@@ -1,3 +1,5 @@
+mod proxy;
+
 use koralang::{
     approve_with_daily_limit_and_reason_as, decide_with_daily_limit_and_reason_as, parse,
     ApprovalError, Decision, Error,
@@ -14,6 +16,9 @@ exit codes: 0 = can / file ok / approved, 2 = ask, 3 = never / declined, 1 = err
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "proxy") {
+        return proxy::run(&args[1..]);
+    }
     let is_approval = args.first().is_some_and(|arg| arg == "approve");
     if is_approval {
         args.remove(0);

@@ -69,6 +69,28 @@ Select a helper when checking or approving an action:
 Without `--as`, checks and approvals continue to use the parent rules.
 An unknown helper returns `never`.
 
+## MCP stdio proxy
+
+Run a server through KORA to check each MCP tool call before forwarding it:
+
+    kora proxy examples/rules.kora --amount refund=amount -- server-command --server-arg
+
+Only `can` tool calls are forwarded. `ask`, `never`, unlisted tools, missing or
+non-whole mapped amounts, and unsupported client requests are blocked without
+prompting. The proxy permits `initialize`, `ping`, `tools/list`, `tools/call`,
+and only the non-actioning `notifications/initialized` and
+`notifications/progress` client notifications. JSON batches, malformed JSON,
+and objects with duplicate keys are rejected. `--as Name` applies a delegation
+helper. Repeat `--amount tool=field` to read each tool's non-negative integer
+amount from that direct field in its `arguments` object. Successful automatic
+calls use the same daily totals as `kora approve`.
+
+The proxy is not a security boundary. Its checks can be bypassed by connecting
+to the server directly or using another client/transport, by changing the rules
+or totals files, or by the server process itself using other tools, programs,
+or external services. It controls only client messages passing through this
+proxy process.
+
 ## Try it (needs Rust: https://rustup.rs)
 
     cargo test
@@ -90,7 +112,5 @@ Treat only exit 0 as permission.
 
 ## Not yet
 
-KORA only evaluates a rule and, with `approve`, collects a one-time human
-response. It does not run or block tools itself, enforce that its decision is
-obeyed, authenticate who is answering, prevent another process from bypassing
-it, or handle delegation.
+KORA does not authenticate who is answering or prevent access paths that
+bypass the proxy.
