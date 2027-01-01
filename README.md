@@ -23,6 +23,27 @@ Amounts must be whole numbers from 0 through the largest supported unsigned
 64-bit value. Plain `can`, `ask`, and `never` rules continue to apply at any
 amount.
 
+Add a daily cap to a limited rule with `a day`:
+
+    refund can 50, ask 500, 200 a day
+
+The cap is the sum of amounts automatically allowed for that action in a UTC
+day. If an automatic approval would exceed it, KORA asks when the amount is
+within the rule's `ask` limit, and otherwise denies it. Human-approved actions
+do not count toward the cap. Only `kora approve` records automatic approvals;
+plain checks read the total without changing it. Totals are kept beside the
+rules file in a `<rules-file>.kora-totals` file, protected by a lock and
+atomically updated. Anyone who can edit or delete that totals file can alter or
+reset the cap. Totals and lock files are ignored by Git.
+
+A rule without an ask limit never asks after the daily cap is reached:
+
+    refund can 200, 100 a day
+
+A cap can also limit an otherwise unbounded `can` rule:
+
+    refund can 100 a day
+
 ## Try it (needs Rust: https://rustup.rs)
 
     cargo test
@@ -31,10 +52,12 @@ amount.
     cargo run -- examples/rules.kora refund 51
     cargo run -- approve examples/rules.kora send_email
     cargo run -- approve examples/rules.kora refund 51
+    cargo run -- examples/rules.kora refund 200
 
 The original action check reports `can` (exit 0), `ask` (exit 2), or `never`
 (exit 3). The `approve` command prompts only for an `ask` rule. Only `y` or
-`yes` (case-insensitive) approves that one invocation; no approval is saved.
+`yes` (case-insensitive) approves that one invocation; human approval is not
+saved.
 Declines, empty input, input errors, and non-terminal stdin deny the action
 (exit 3). `can` and `never` do not prompt. Bad rules files still exit 1.
 

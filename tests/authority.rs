@@ -73,7 +73,6 @@ fn rejects_bad_files() {
         "agent A\nrefund can 51, ask 50",
         "agent A\nrefund can 50, ask 500000000000000000000000000000",
         "agent A\nrefund ask -1",
-        "agent A\nrefund can 50",
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }

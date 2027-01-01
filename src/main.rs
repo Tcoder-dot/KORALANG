@@ -1,5 +1,6 @@
-use koralang::{approve_with_amount, parse, ApprovalError, Decision};
+use koralang::{approve_with_daily_limit, decide_with_daily_limit, parse, ApprovalError, Decision};
 use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
@@ -41,8 +42,9 @@ fn main() -> ExitCode {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stdin_is_terminal = stdin.is_terminal();
-        return match approve_with_amount(
+        return match approve_with_daily_limit(
             &source,
+            Path::new(path),
             action.expect("approval command requires an action"),
             amount,
             &mut stdin.lock(),
@@ -55,24 +57,43 @@ fn main() -> ExitCode {
                 eprintln!("{path}, line {}: {}", e.line, e.message);
                 ExitCode::from(1)
             }
+            Err(ApprovalError::Daily(e)) => {
+                eprintln!("{path}: cannot enforce daily limit: {e}");
+                ExitCode::from(3)
+            }
             Err(ApprovalError::Io(e)) => {
                 eprintln!("cannot display approval prompt: {e}");
                 ExitCode::from(1)
             }
         };
     }
-    let rules = match parse(&source) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{path}, line {}: {}", e.line, e.message);
-            return ExitCode::from(1);
-        }
-    };
     let Some(action) = action else {
+        let rules = match parse(&source) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{path}, line {}: {}", e.line, e.message);
+                return ExitCode::from(1);
+            }
+        };
         println!("ok: agent {} has {} rule(s)", rules.agent, rules.len());
         return ExitCode::SUCCESS;
     };
-    let (text, code) = match rules.decide_with_amount(action, amount) {
+    let decision = match decide_with_daily_limit(&source, Path::new(path), action, amount) {
+        Ok(decision) => decision,
+        Err(ApprovalError::Rules(e)) => {
+            eprintln!("{path}, line {}: {}", e.line, e.message);
+            return ExitCode::from(1);
+        }
+        Err(ApprovalError::Daily(e)) => {
+            eprintln!("{path}: cannot enforce daily limit: {e}");
+            return ExitCode::from(3);
+        }
+        Err(ApprovalError::Io(e)) => {
+            eprintln!("cannot display approval prompt: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let (text, code) = match decision {
         Decision::Can => ("can", 0),
         Decision::Ask => ("ask", 2),
         Decision::Never => ("never", 3),

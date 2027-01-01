@@ -1,6 +1,9 @@
 //! KORA 0.1: authority rules. Anything not listed is blocked.
+mod daily;
+
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -20,7 +23,8 @@ enum ActionRule {
     Plain(Decision),
     Limited {
         can_limit: Option<u64>,
-        ask_limit: u64,
+        ask_limit: Option<u64>,
+        daily_limit: Option<u64>,
     },
 }
 
@@ -32,14 +36,30 @@ impl Rules {
 
     /// Evaluate an action with an optional non-negative whole-number amount.
     pub fn decide_with_amount(&self, action: &str, amount: Option<u64>) -> Decision {
+        if self.daily_limit(action).is_some() {
+            return Decision::Never;
+        }
+        self.decide_without_daily_limit(action, amount)
+    }
+
+    fn decide_without_daily_limit(&self, action: &str, amount: Option<u64>) -> Decision {
         match self.actions.get(action) {
             Some(ActionRule::Plain(decision)) => *decision,
             Some(ActionRule::Limited {
                 can_limit,
                 ask_limit,
+                daily_limit,
+                ..
             }) => match amount {
-                Some(amount) if can_limit.is_some_and(|limit| amount <= limit) => Decision::Can,
-                Some(amount) if amount <= *ask_limit => Decision::Ask,
+                Some(amount)
+                    if can_limit.is_some_and(|limit| amount <= limit)
+                        || (can_limit.is_none()
+                            && ask_limit.is_none()
+                            && daily_limit.is_some()) =>
+                {
+                    Decision::Can
+                }
+                Some(amount) if ask_limit.is_some_and(|limit| amount <= limit) => Decision::Ask,
                 _ => Decision::Never,
             },
             None => Decision::Never,
@@ -64,6 +84,7 @@ pub struct Error {
 #[derive(Debug)]
 pub enum ApprovalError {
     Rules(Error),
+    Daily(io::Error),
     Io(io::Error),
 }
 
@@ -71,6 +92,7 @@ impl std::fmt::Display for ApprovalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rules(error) => write!(f, "line {}: {}", error.line, error.message),
+            Self::Daily(error) => write!(f, "daily limit: {error}"),
             Self::Io(error) => write!(f, "{error}"),
         }
     }
@@ -124,18 +146,66 @@ pub fn parse(source: &str) -> Result<Rules, Error> {
             [_, decision] => ActionRule::Plain(parse_decision(decision, line)?),
             [_, "ask", limit] => ActionRule::Limited {
                 can_limit: None,
-                ask_limit: parse_amount(limit, line)?,
+                ask_limit: Some(parse_amount(limit, line)?),
+                daily_limit: None,
             },
-            [_, "can", can_limit, "ask", ask_limit] => {
+            [_, "can", can_limit, "ask", ask_limit, daily_limit, "a", "day"] => {
                 let can_limit =
                     parse_amount(can_limit.strip_suffix(',').unwrap_or(can_limit), line)?;
-                let ask_limit = parse_amount(ask_limit, line)?;
+                let ask_limit =
+                    parse_amount(ask_limit.strip_suffix(',').unwrap_or(ask_limit), line)?;
+                let daily_limit =
+                    parse_amount(daily_limit.strip_suffix(',').unwrap_or(daily_limit), line)?;
                 if ask_limit <= can_limit {
                     return err(line, "ask limit must exceed can limit");
                 }
                 ActionRule::Limited {
                     can_limit: Some(can_limit),
-                    ask_limit,
+                    ask_limit: Some(ask_limit),
+                    daily_limit: Some(daily_limit),
+                }
+            }
+            [_, "can", daily_limit, "a", "day"] | [_, "can,", daily_limit, "a", "day"] => {
+                ActionRule::Limited {
+                    can_limit: None,
+                    ask_limit: None,
+                    daily_limit: Some(parse_amount(
+                        daily_limit.strip_suffix(',').unwrap_or(daily_limit),
+                        line,
+                    )?),
+                }
+            }
+            [_, "can", can_limit, daily_limit, "a", "day"] => ActionRule::Limited {
+                can_limit: Some(parse_amount(
+                    can_limit.strip_suffix(',').unwrap_or(can_limit),
+                    line,
+                )?),
+                ask_limit: None,
+                daily_limit: Some(parse_amount(
+                    daily_limit.strip_suffix(',').unwrap_or(daily_limit),
+                    line,
+                )?),
+            },
+            [_, "can", can_limit] => ActionRule::Limited {
+                can_limit: Some(parse_amount(
+                    can_limit.strip_suffix(',').unwrap_or(can_limit),
+                    line,
+                )?),
+                ask_limit: None,
+                daily_limit: None,
+            },
+            [_, "can", can_limit, "ask", ask_limit] => {
+                let can_limit =
+                    parse_amount(can_limit.strip_suffix(',').unwrap_or(can_limit), line)?;
+                let ask_limit =
+                    parse_amount(ask_limit.strip_suffix(',').unwrap_or(ask_limit), line)?;
+                if ask_limit <= can_limit {
+                    return err(line, "ask limit must exceed can limit");
+                }
+                ActionRule::Limited {
+                    can_limit: Some(can_limit),
+                    ask_limit: Some(ask_limit),
+                    daily_limit: None,
                 }
             }
             [_, word, ..] => {
@@ -219,7 +289,133 @@ pub fn approve_with_amount<R: BufRead, W: Write>(
     stdin_is_terminal: bool,
 ) -> Result<Decision, ApprovalError> {
     let rules = parse(source).map_err(ApprovalError::Rules)?;
-    match rules.decide_with_amount(action, amount) {
+    approve_decision(
+        &rules.agent,
+        action,
+        amount,
+        rules.decide_with_amount(action, amount),
+        input,
+        output,
+        stdin_is_terminal,
+    )
+}
+
+/// Evaluate a rules file using its daily totals; only an automatic `can`
+/// updates those totals.
+pub fn decide_with_daily_limit(
+    source: &str,
+    rules_path: &Path,
+    action: &str,
+    amount: Option<u64>,
+) -> Result<Decision, ApprovalError> {
+    let rules = parse(source).map_err(ApprovalError::Rules)?;
+    let Some(daily_limit) = rules.daily_limit(action) else {
+        return Ok(rules.decide_with_amount(action, amount));
+    };
+    let day = daily::utc_day().map_err(ApprovalError::Daily)?;
+    let store = daily::TotalsLock::acquire(rules_path, day).map_err(ApprovalError::Daily)?;
+    let used = store.used(action);
+    let decision = rules.decide_with_daily_usage(action, amount, used, daily_limit);
+    store.release().map_err(ApprovalError::Daily)?;
+    Ok(decision)
+}
+
+/// Evaluate a rules file and record an automatic approval within its daily cap.
+pub fn approve_with_daily_limit<R: BufRead, W: Write>(
+    source: &str,
+    rules_path: &Path,
+    action: &str,
+    amount: Option<u64>,
+    input: &mut R,
+    output: &mut W,
+    stdin_is_terminal: bool,
+) -> Result<Decision, ApprovalError> {
+    let rules = parse(source).map_err(ApprovalError::Rules)?;
+    let Some(daily_limit) = rules.daily_limit(action) else {
+        return approve_decision(
+            &rules.agent,
+            action,
+            amount,
+            rules.decide_with_amount(action, amount),
+            input,
+            output,
+            stdin_is_terminal,
+        );
+    };
+
+    let day = daily::utc_day().map_err(ApprovalError::Daily)?;
+    let mut store = daily::TotalsLock::acquire(rules_path, day).map_err(ApprovalError::Daily)?;
+    let used = store.used(action);
+    let decision = rules.decide_with_daily_usage(action, amount, used, daily_limit);
+    if decision == Decision::Can {
+        let amount = amount.expect("daily automatic approval requires an amount");
+        store.record(action, amount).map_err(ApprovalError::Daily)?;
+    }
+    store.release().map_err(ApprovalError::Daily)?;
+
+    approve_decision(
+        &rules.agent,
+        action,
+        amount,
+        decision,
+        input,
+        output,
+        stdin_is_terminal,
+    )
+}
+
+impl Rules {
+    fn daily_limit(&self, action: &str) -> Option<u64> {
+        match self.actions.get(action) {
+            Some(ActionRule::Limited { daily_limit, .. }) => *daily_limit,
+            _ => None,
+        }
+    }
+
+    fn decide_with_daily_usage(
+        &self,
+        action: &str,
+        amount: Option<u64>,
+        used: u64,
+        daily_limit: u64,
+    ) -> Decision {
+        let Some(ActionRule::Limited {
+            can_limit,
+            ask_limit,
+            ..
+        }) = self.actions.get(action)
+        else {
+            return self.decide_without_daily_limit(action, amount);
+        };
+        match amount {
+            Some(amount)
+                if can_limit.is_some_and(|limit| amount <= limit)
+                    || (can_limit.is_none() && ask_limit.is_none()) =>
+            {
+                if amount <= daily_limit.saturating_sub(used) {
+                    Decision::Can
+                } else {
+                    ask_limit
+                        .is_some_and(|limit| amount <= limit)
+                        .then_some(Decision::Ask)
+                        .unwrap_or(Decision::Never)
+                }
+            }
+            _ => self.decide_without_daily_limit(action, amount),
+        }
+    }
+}
+
+fn approve_decision<R: BufRead, W: Write>(
+    agent: &str,
+    action: &str,
+    amount: Option<u64>,
+    decision: Decision,
+    input: &mut R,
+    output: &mut W,
+    stdin_is_terminal: bool,
+) -> Result<Decision, ApprovalError> {
+    match decision {
         Decision::Can => Ok(Decision::Can),
         Decision::Never => Ok(Decision::Never),
         Decision::Ask if !stdin_is_terminal => Ok(Decision::Never),
@@ -228,12 +424,12 @@ pub fn approve_with_amount<R: BufRead, W: Write>(
                 Some(amount) => write!(
                     output,
                     "Agent {} requests action {} for amount {}.\nAllow once? [y/N] ",
-                    rules.agent, action, amount
+                    agent, action, amount
                 ),
                 None => write!(
                     output,
                     "Agent {} requests action {}.\nAllow once? [y/N] ",
-                    rules.agent, action
+                    agent, action
                 ),
             }
             .map_err(ApprovalError::Io)?;
