@@ -15,11 +15,19 @@ Anything not listed is `never`. A file with any error allows nothing.
     cargo test
     cargo run -- examples/rules.kora
     cargo run -- examples/rules.kora send_email
+    cargo run -- approve examples/rules.kora send_email
 
-Exit codes: 0 can / file ok, 2 ask, 3 never, 1 error.
-Treat only 0 as permission.
+The original action check reports `can` (exit 0), `ask` (exit 2), or `never`
+(exit 3). The `approve` command prompts only for an `ask` rule. Only `y` or
+`yes` (case-insensitive) approves that one invocation; no approval is saved.
+Declines, empty input, input errors, and non-terminal stdin deny the action
+(exit 3). `can` and `never` do not prompt. Bad rules files still exit 1.
+
+Treat only exit 0 as permission.
 
 ## Not yet
 
-KORA 0.1 only answers the question. It does not run or block tools itself,
-prompt for approval, apply limits or handle delegation.
+KORA only evaluates a rule and, with `approve`, collects a one-time human
+response. It does not run or block tools itself, enforce that its decision is
+obeyed, authenticate who is answering, prevent another process from bypassing
+it, apply limits, or handle delegation.
