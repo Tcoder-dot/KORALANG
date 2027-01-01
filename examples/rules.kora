@@ -1,0 +1,5 @@
+agent Assistant
+
+read_email   can
+send_email   ask
+delete_files never
