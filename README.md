@@ -2,7 +2,7 @@
 
 KORA
 
-A programming language for AI agent security and authority governance.
+KORA is a domain-specific programming language for defining and governing AI agent authority. Express permissions, human approval requirements, action limits and operational boundaries through simple, explicit syntax.
 
 KORA lets developers define what AI agents are allowed to do, what requires human approval, and what must never happen.
 
