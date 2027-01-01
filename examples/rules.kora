@@ -3,3 +3,4 @@ agent Assistant
 read_email   can
 send_email   ask
 delete_files never
+refund can 50, ask 500

@@ -11,6 +11,39 @@ fn decides_listed_actions() {
 }
 
 #[test]
+fn enforces_per_action_amount_limits_at_each_boundary() {
+    let rules = parse("agent A\nrefund can 50, ask 500\npay ask 200\n").unwrap();
+
+    for (action, amount, expected) in [
+        ("refund", None, Decision::Never),
+        ("refund", Some(50), Decision::Can),
+        ("refund", Some(51), Decision::Ask),
+        ("refund", Some(500), Decision::Ask),
+        ("refund", Some(501), Decision::Never),
+        ("pay", None, Decision::Never),
+        ("pay", Some(0), Decision::Ask),
+        ("pay", Some(200), Decision::Ask),
+        ("pay", Some(201), Decision::Never),
+    ] {
+        assert_eq!(
+            rules.decide_with_amount(action, amount),
+            expected,
+            "{action} {amount:?}"
+        );
+    }
+}
+
+#[test]
+fn plain_rules_apply_to_any_amount() {
+    let rules = parse("agent A\nalways can\nconfirm ask\nblocked never\n").unwrap();
+    for amount in [None, Some(0), Some(50), Some(u64::MAX)] {
+        assert_eq!(rules.decide_with_amount("always", amount), Decision::Can);
+        assert_eq!(rules.decide_with_amount("confirm", amount), Decision::Ask);
+        assert_eq!(rules.decide_with_amount("blocked", amount), Decision::Never);
+    }
+}
+
+#[test]
 fn blocks_unlisted_and_lookalikes() {
     let r = parse(GOOD).unwrap();
     for a in ["pay", "Read_email", "read_email ", "read_emails", ""] {
@@ -36,6 +69,11 @@ fn rejects_bad_files() {
         "agent A\nagent B",
         "agent A\nre-ad can",
         "agent A\ngood can\nbroken",
+        "agent A\nrefund can 50, ask 50",
+        "agent A\nrefund can 51, ask 50",
+        "agent A\nrefund can 50, ask 500000000000000000000000000000",
+        "agent A\nrefund ask -1",
+        "agent A\nrefund can 50",
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }

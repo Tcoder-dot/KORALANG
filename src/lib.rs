@@ -12,13 +12,38 @@ pub enum Decision {
 #[derive(Debug)]
 pub struct Rules {
     pub agent: String,
-    actions: HashMap<String, Decision>,
+    actions: HashMap<String, ActionRule>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ActionRule {
+    Plain(Decision),
+    Limited {
+        can_limit: Option<u64>,
+        ask_limit: u64,
+    },
 }
 
 impl Rules {
-    /// Unlisted actions are always blocked.
+    /// Unlisted actions are always blocked. Limited rules require an amount.
     pub fn decide(&self, action: &str) -> Decision {
-        self.actions.get(action).copied().unwrap_or(Decision::Never)
+        self.decide_with_amount(action, None)
+    }
+
+    /// Evaluate an action with an optional non-negative whole-number amount.
+    pub fn decide_with_amount(&self, action: &str, amount: Option<u64>) -> Decision {
+        match self.actions.get(action) {
+            Some(ActionRule::Plain(decision)) => *decision,
+            Some(ActionRule::Limited {
+                can_limit,
+                ask_limit,
+            }) => match amount {
+                Some(amount) if can_limit.is_some_and(|limit| amount <= limit) => Decision::Can,
+                Some(amount) if amount <= *ask_limit => Decision::Ask,
+                _ => Decision::Never,
+            },
+            None => Decision::Never,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -54,7 +79,10 @@ impl std::fmt::Display for ApprovalError {
 impl std::error::Error for ApprovalError {}
 
 fn err<T>(line: usize, message: impl Into<String>) -> Result<T, Error> {
-    Err(Error { line, message: message.into() })
+    Err(Error {
+        line,
+        message: message.into(),
+    })
 }
 
 fn valid_name(s: &str) -> bool {
@@ -85,37 +113,87 @@ pub fn parse(source: &str) -> Result<Rules, Error> {
         if words[0] == "agent" {
             return err(line, "only one agent per file");
         }
-        if words.len() != 2 {
-            return err(line, "write one action and one word, like: send_email ask");
-        }
-        let (action, word) = (words[0], words[1]);
+        let action = words[0];
         if !valid_name(action) {
-            return err(line, format!("\"{action}\" is not a valid action name (use letters, numbers and _)"));
+            return err(
+                line,
+                format!("\"{action}\" is not a valid action name (use letters, numbers and _)"),
+            );
         }
-        let decision = match word {
-            "can" => Decision::Can,
-            "ask" => Decision::Ask,
-            "never" => Decision::Never,
-            other => {
-                let hint = match other.to_ascii_lowercase().as_str() {
-                    "cna" | "cn" | "can" | "allow" => " Did you mean \"can\"?",
-                    "aks" | "sak" | "ask" => " Did you mean \"ask\"?",
-                    "nver" | "neve" | "never" | "deny" | "block" => " Did you mean \"never\"?",
-                    _ => " Use can, ask or never.",
-                };
-                return err(line, format!("unknown word \"{other}\".{hint}"));
+        let rule = match words.as_slice() {
+            [_, decision] => ActionRule::Plain(parse_decision(decision, line)?),
+            [_, "ask", limit] => ActionRule::Limited {
+                can_limit: None,
+                ask_limit: parse_amount(limit, line)?,
+            },
+            [_, "can", can_limit, "ask", ask_limit] => {
+                let can_limit =
+                    parse_amount(can_limit.strip_suffix(',').unwrap_or(can_limit), line)?;
+                let ask_limit = parse_amount(ask_limit, line)?;
+                if ask_limit <= can_limit {
+                    return err(line, "ask limit must exceed can limit");
+                }
+                ActionRule::Limited {
+                    can_limit: Some(can_limit),
+                    ask_limit,
+                }
+            }
+            [_, word, ..] => {
+                return err(
+                    line,
+                    format!("invalid rule for action \"{action}\" near \"{word}\""),
+                );
+            }
+            _ => {
+                return err(
+                    line,
+                    "write one action and a decision, like: send_email ask",
+                )
             }
         };
         if let Some(first) = first_seen.insert(action.to_string(), line) {
-            return err(line, format!("\"{action}\" already has a rule on line {first}"));
+            return err(
+                line,
+                format!("\"{action}\" already has a rule on line {first}"),
+            );
         }
-        actions.insert(action.to_string(), decision);
+        actions.insert(action.to_string(), rule);
     }
 
     match agent {
         Some(agent) => Ok(Rules { agent, actions }),
         None => err(1, "the file has no rules; start with: agent <Name>"),
     }
+}
+
+fn parse_decision(word: &str, line: usize) -> Result<Decision, Error> {
+    match word {
+        "can" => Ok(Decision::Can),
+        "ask" => Ok(Decision::Ask),
+        "never" => Ok(Decision::Never),
+        other => {
+            let hint = match other.to_ascii_lowercase().as_str() {
+                "cna" | "cn" | "allow" => " Did you mean \"can\"?",
+                "aks" | "sak" => " Did you mean \"ask\"?",
+                "nver" | "neve" | "deny" | "block" => " Did you mean \"never\"?",
+                _ => " Use can, ask or never.",
+            };
+            err(line, format!("unknown word \"{other}\".{hint}"))
+        }
+    }
+}
+
+fn parse_amount(value: &str, line: usize) -> Result<u64, Error> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return err(
+            line,
+            format!("invalid amount \"{value}\" (use a whole number 0 or more)"),
+        );
+    }
+    value.parse().map_err(|_| Error {
+        line,
+        message: format!("amount \"{value}\" is too large"),
+    })
 }
 
 /// Evaluate an action and prompt for one-time approval when its rule is `ask`.
@@ -128,17 +206,36 @@ pub fn approve<R: BufRead, W: Write>(
     output: &mut W,
     stdin_is_terminal: bool,
 ) -> Result<Decision, ApprovalError> {
+    approve_with_amount(source, action, None, input, output, stdin_is_terminal)
+}
+
+/// Evaluate an action and include its amount in any one-time approval prompt.
+pub fn approve_with_amount<R: BufRead, W: Write>(
+    source: &str,
+    action: &str,
+    amount: Option<u64>,
+    input: &mut R,
+    output: &mut W,
+    stdin_is_terminal: bool,
+) -> Result<Decision, ApprovalError> {
     let rules = parse(source).map_err(ApprovalError::Rules)?;
-    match rules.decide(action) {
+    match rules.decide_with_amount(action, amount) {
         Decision::Can => Ok(Decision::Can),
         Decision::Never => Ok(Decision::Never),
         Decision::Ask if !stdin_is_terminal => Ok(Decision::Never),
         Decision::Ask => {
-            write!(
-                output,
-                "Agent {} requests action {}.\nAllow once? [y/N] ",
-                rules.agent, action
-            )
+            match amount {
+                Some(amount) => write!(
+                    output,
+                    "Agent {} requests action {} for amount {}.\nAllow once? [y/N] ",
+                    rules.agent, action, amount
+                ),
+                None => write!(
+                    output,
+                    "Agent {} requests action {}.\nAllow once? [y/N] ",
+                    rules.agent, action
+                ),
+            }
             .map_err(ApprovalError::Io)?;
             output.flush().map_err(ApprovalError::Io)?;
 
@@ -157,7 +254,7 @@ pub fn approve<R: BufRead, W: Write>(
 
 #[cfg(test)]
 mod approval_tests {
-    use super::{approve, ApprovalError, Decision};
+    use super::{approve, approve_with_amount, ApprovalError, Decision};
     use std::io::{self, BufRead, Cursor};
 
     fn run(
@@ -200,6 +297,25 @@ mod approval_tests {
                 "Agent Helper requests action send.\nAllow once? [y/N] "
             );
         }
+    }
+
+    #[test]
+    fn amount_appears_in_the_approval_prompt() {
+        let mut input = Cursor::new(b"yes\n");
+        let mut output = Vec::new();
+        let result = approve_with_amount(
+            "agent Helper\nrefund can 50, ask 500\n",
+            "refund",
+            Some(51),
+            &mut input,
+            &mut output,
+            true,
+        );
+        assert!(matches!(result, Ok(Decision::Can)));
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Agent Helper requests action refund for amount 51.\nAllow once? [y/N] "
+        );
     }
 
     #[test]
