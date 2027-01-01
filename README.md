@@ -1,13 +1,26 @@
 # KORA
 
-KORA is a small, fail-closed policy checker for AI-agent actions. A rules file
-says which actions are allowed (`can`), require a human decision (`ask`), or
-are blocked (`never`). Actions not listed are blocked. KORA can check a decision
-from the command line, prompt for a one-time approval, or gate MCP tool calls
-through its stdio proxy.
+KORA
 
-KORA makes decisions; it is not a sandbox and cannot control actions that
-bypass it.
+A programming language for AI agent security and authority governance.
+
+KORA lets developers define what AI agents are allowed to do, what requires human approval, and what must never happen.
+
+Using a simple, explicit syntax, developers can declare agent permissions, action limits, approval thresholds and operational boundaries.
+
+KORA 0.1 introduces three fundamental permission states:
+
+- "can" — automatically allowed.
+- "ask" — requires a human decision.
+- "never" — explicitly prohibited.
+
+Actions not declared in the rules file are denied by default.
+
+KORA is designed as a standalone domain-specific programming language, implemented in Rust. Its current implementation evaluates authority rules, supports one-time human approval and maintains daily action limits.
+
+KORA defines the boundaries of AI agent authority.
+
+It makes decisions; it does not yet enforce those decisions against every possible execution path. It is not a sandbox.
 
 ## Demo
 
