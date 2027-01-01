@@ -132,8 +132,8 @@ fn proxy_forwards_only_can_calls_and_rejects_bad_or_unapproved_messages() {
     assert!(stdout.contains("Method not allowed by KORA"));
     let stderr = text(&output.stderr);
     assert!(stderr.contains("\"read\" can"));
-    assert!(stderr.contains("\"read\" never"));
-    assert!(stderr.contains("\"ask_me\" never"));
+    assert!(stderr.contains("\"read\" ask"));
+    assert!(stderr.contains("\"ask_me\" ask"));
     assert!(stderr.contains("\"blocked\" never"));
     assert!(stderr.contains("\"unlisted\" never"));
     assert!(stderr.contains("rejected client JSON"));

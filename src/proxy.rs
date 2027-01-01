@@ -1,4 +1,4 @@
-use koralang::{approve_with_daily_limit_and_reason_as, parse, ApprovalError, Decision};
+use koralang::{approve_with_daily_limit_policy_and_reason_as, parse, ApprovalError, Decision};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
@@ -224,7 +224,7 @@ fn relay(
                     };
                     let mut input = io::Cursor::new(Vec::<u8>::new());
                     let mut prompt = Vec::new();
-                    let result = approve_with_daily_limit_and_reason_as(
+                    let result = approve_with_daily_limit_policy_and_reason_as(
                         source,
                         std::path::Path::new(rules_path),
                         &tool_name,
@@ -235,12 +235,12 @@ fn relay(
                         helper,
                     );
                     match result {
-                        Ok((Decision::Can, _)) => {
-                            log_decision(&tool_name, "can");
+                        Ok((policy_decision, Decision::Can, _)) => {
+                            log_decision(&tool_name, decision_name(policy_decision));
                             write_to_server(&mut server_input, &message)?;
                         }
-                        Ok((decision, reason)) => {
-                            log_decision(&tool_name, decision_name(decision));
+                        Ok((policy_decision, _, reason)) => {
+                            log_decision(&tool_name, decision_name(policy_decision));
                             let reason = reason.unwrap_or_else(|| "blocked by policy".to_string());
                             write_json(&mut stdout, &tool_error(id, &reason))?;
                         }

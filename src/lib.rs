@@ -798,6 +798,31 @@ pub fn approve_with_daily_limit_and_reason_as<R: BufRead, W: Write>(
     stdin_is_terminal: bool,
     helper_name: Option<&str>,
 ) -> Result<(Decision, Option<String>), ApprovalError> {
+    approve_with_daily_limit_policy_and_reason_as(
+        source,
+        rules_path,
+        action,
+        amount,
+        input,
+        output,
+        stdin_is_terminal,
+        helper_name,
+    )
+    .map(|(_, result, reason)| (result, reason))
+}
+
+/// Evaluate and approve an action, preserving both the policy decision and
+/// the final outcome after any interactive approval.
+pub fn approve_with_daily_limit_policy_and_reason_as<R: BufRead, W: Write>(
+    source: &str,
+    rules_path: &Path,
+    action: &str,
+    amount: Option<u64>,
+    input: &mut R,
+    output: &mut W,
+    stdin_is_terminal: bool,
+    helper_name: Option<&str>,
+) -> Result<(Decision, Decision, Option<String>), ApprovalError> {
     let rules = parse(source).map_err(ApprovalError::Rules)?;
     let Some(helper_name) = helper_name else {
         let Some(daily_limit) = rules.daily_limit(action) else {
@@ -812,7 +837,7 @@ pub fn approve_with_daily_limit_and_reason_as<R: BufRead, W: Write>(
                 output,
                 stdin_is_terminal,
             )?;
-            return Ok((result, reason));
+            return Ok((decision, result, reason));
         };
 
         let day = daily::utc_day().map_err(ApprovalError::Daily)?;
@@ -836,10 +861,11 @@ pub fn approve_with_daily_limit_and_reason_as<R: BufRead, W: Write>(
             output,
             stdin_is_terminal,
         )?;
-        return Ok((result, reason));
+        return Ok((decision, result, reason));
     };
     let Some(helper) = rules.helpers.get(helper_name) else {
         return Ok((
+            Decision::Never,
             Decision::Never,
             Some(format!("unknown helper \"{helper_name}\"")),
         ));
@@ -897,7 +923,7 @@ pub fn approve_with_daily_limit_and_reason_as<R: BufRead, W: Write>(
         output,
         stdin_is_terminal,
     )?;
-    Ok((result, reason))
+    Ok((decision, result, reason))
 }
 
 impl Rules {
