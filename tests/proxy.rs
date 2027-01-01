@@ -206,6 +206,53 @@ fn proxy_records_automatic_approvals_in_daily_totals() {
 }
 
 #[test]
+fn proxy_logs_ask_as_ask_while_blocking_the_call() {
+    let directory = TestDir::new();
+    let path = directory.rules("agent Assistant\nwrite_file ask\n");
+    let marker = directory.marker();
+    let output = run_proxy(
+        &path,
+        &marker,
+        &format!("{}\n", call(1, "write_file", r#"{"path":"blocked.txt"}"#)),
+        &[],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(!marker.exists());
+    assert!(text(&output.stdout).contains(r#""isError":true"#));
+    assert!(text(&output.stderr).contains("\"write_file\" ask"));
+    assert!(!text(&output.stderr).contains("\"write_file\" never"));
+}
+
+#[test]
+fn proxy_accepts_punctuated_tool_names_with_daily_totals() {
+    let directory = TestDir::new();
+    let path = directory.rules("agent Assistant\nfilesystem.read-file can 10, 5 a day\n");
+    let marker = directory.marker();
+    let input = format!(
+        "{}\n{}\n",
+        call(1, "filesystem.read-file", r#"{"amount":3}"#),
+        call(2, "filesystem.read-file", r#"{"amount":3}"#)
+    );
+    let output = run_proxy(
+        &path,
+        &marker,
+        &input,
+        &["--amount", "filesystem.read-file=amount"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        fs::read_to_string(marker)
+            .unwrap()
+            .matches(r#""method":"tools/call""#)
+            .count(),
+        1
+    );
+    assert!(text(&output.stdout).contains("remaining daily cap"));
+}
+
+#[test]
 fn invalid_rules_do_not_start_server() {
     let directory = TestDir::new();
     let path = directory.rules("agent Assistant\nread maybe\n");
@@ -216,4 +263,201 @@ fn invalid_rules_do_not_start_server() {
     assert!(!marker.exists());
     assert!(text(&output.stderr).contains("line 2"));
     assert!(text(&output.stderr).contains("bad line: read maybe"));
+}
+
+#[test]
+fn recipient_rule_examples_have_expected_decisions_and_blocked_calls_never_reach_server() {
+    let directory = TestDir::new();
+    let path =
+        directory.rules("agent MailAgent\nsend_email can to @acme.com, ask to bob@other.com\n");
+    let marker = directory.marker();
+    let examples = [
+        (r#"{"to":"alice@acme.com"}"#, "can"),
+        (r#"{"to":"bob@other.com"}"#, "ask"),
+        (r#"{"to":"eve@elsewhere.test"}"#, "never"),
+        (r#"{"to":"alice@sub.acme.com"}"#, "never"),
+        (r#"{"to":["alice@acme.com","bob@other.com"]}"#, "ask"),
+        (
+            r#"{"to":["alice@acme.com"],"cc":["eve@elsewhere.test"]}"#,
+            "never",
+        ),
+        (r#"{"to":"bob@other.com","cc":"alice@acme.com"}"#, "ask"),
+        (r#"{"bcc":"alice@acme.com"}"#, "can"),
+        (r#"{"subject":"No recipient"}"#, "never"),
+        (r#"{"to":[]}"#, "never"),
+        (r#"{"to":42}"#, "never"),
+        (r#"{"to":"not-an-address"}"#, "never"),
+        (
+            r#"{"to":"alice@acme.com","from":"alice@acme.com"}"#,
+            "never",
+        ),
+        (
+            r#"{"to":"alice@acme.com","subject":"Hello","body":"Hi"}"#,
+            "can",
+        ),
+        (r#"{"to":"ALICE@ACME.COM"}"#, "can"),
+    ];
+    let input = examples
+        .iter()
+        .enumerate()
+        .map(|(index, (arguments, _))| call(index as u64 + 1, "send_email", arguments))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let output = run_proxy(
+        &path,
+        &marker,
+        &input,
+        &[
+            "--to",
+            "send_email=to,cc,bcc",
+            "--safe",
+            "send_email=subject,body",
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let forwarded = fs::read_to_string(marker).unwrap();
+    let forwarded_ids: Vec<_> = forwarded
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["id"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    let expected_can_ids: Vec<_> = examples
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, decision))| (*decision == "can").then_some(index as u64 + 1))
+        .collect();
+    assert_eq!(forwarded_ids, expected_can_ids);
+    assert_eq!(
+        text(&output.stdout).matches(r#""isError":true"#).count(),
+        11
+    );
+    let stderr = text(&output.stderr);
+    let logged_decisions: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("kora proxy: \"send_email\" "))
+        .collect();
+    let expected_decisions: Vec<_> = examples.iter().map(|(_, decision)| *decision).collect();
+    assert_eq!(logged_decisions, expected_decisions);
+}
+
+#[test]
+fn recipient_parser_rejects_malformed_single_string_addresses_before_forwarding() {
+    let directory = TestDir::new();
+    let path = directory.rules("agent MailAgent\nsend_email can to @acme.com\n");
+    let marker = directory.marker();
+    let invalid = [
+        r#"{"to":"a@acme.com, eve@evil.com"}"#,
+        r#"{"to":"eve%evil.com@acme.com"}"#,
+        r#"{"to":"a@evil.com@acme.com"}"#,
+        r#"{"to":"a@acme.com."}"#,
+        r#"{"to":"\"a\"@acme.com"}"#,
+        r#"{"to":"a@bücher.example"}"#,
+    ];
+    let input = invalid
+        .iter()
+        .enumerate()
+        .map(|(index, arguments)| call(index as u64 + 1, "send_email", arguments))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let output = run_proxy(&path, &marker, &input, &["--to", "send_email=to"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(!marker.exists(), "malformed recipients reached the server");
+    assert_eq!(text(&output.stdout).matches(r#""isError":true"#).count(), 6);
+    assert_eq!(
+        text(&output.stderr).matches("\"send_email\" never").count(),
+        6
+    );
+}
+
+#[test]
+fn recipient_rule_without_to_mapping_is_blocked_before_forwarding() {
+    let directory = TestDir::new();
+    let path = directory.rules("agent MailAgent\nsend_email can to @acme.com\n");
+    let marker = directory.marker();
+    let output = run_proxy(
+        &path,
+        &marker,
+        &format!("{}\n", call(1, "send_email", r#"{"to":"a@acme.com"}"#)),
+        &[],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(!marker.exists());
+    assert!(text(&output.stdout).contains(r#""isError":true"#));
+    assert!(text(&output.stderr).contains("\"send_email\" never"));
+}
+
+#[test]
+fn recipient_rule_with_selected_helper_is_never_and_never_reaches_server() {
+    let directory = TestDir::new();
+    let path = directory.rules(
+        "agent MailAgent\nsend_email can to @acme.com\n  helper Intern\n    send_email never\n",
+    );
+    let marker = directory.marker();
+    let output = run_proxy(
+        &path,
+        &marker,
+        &format!("{}\n", call(1, "send_email", r#"{"to":"a@acme.com"}"#)),
+        &["--as", "Intern", "--to", "send_email=to"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !marker.exists(),
+        "the helper's recipient call reached the server"
+    );
+    assert!(text(&output.stdout).contains(r#""isError":true"#));
+    assert!(text(&output.stderr).contains("\"send_email\" never"));
+}
+
+#[test]
+fn recipient_proxy_rejects_amount_mapping_for_to_rule() {
+    let directory = TestDir::new();
+    let path = directory.rules("agent MailAgent\nsend_email can to @acme.com\n");
+    let marker = directory.marker();
+    let output = run_proxy(&path, &marker, "", &["--amount", "send_email=amount"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!marker.exists());
+    assert!(text(&output.stderr).contains("cannot be combined with --to"));
+}
+
+#[test]
+fn recipient_proxy_rejects_undeclared_and_non_scalar_safe_fields() {
+    let directory = TestDir::new();
+    let path = directory.rules("agent MailAgent\nsend_email can to @acme.com\n");
+    let marker = directory.marker();
+    let input = [
+        r#"{"to":"a@acme.com","options":{"to":"eve@evil.com"}}"#,
+        r#"{"to":"a@acme.com","subject":{"to":"eve@evil.com"}}"#,
+        r#"{"to":"a@acme.com","subject":null}"#,
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, arguments)| call(index as u64 + 1, "send_email", arguments))
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    let output = run_proxy(
+        &path,
+        &marker,
+        &input,
+        &[
+            "--to",
+            "send_email=to,cc,bcc",
+            "--safe",
+            "send_email=subject",
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(!marker.exists(), "unsafe arguments reached the server");
+    assert_eq!(text(&output.stdout).matches(r#""isError":true"#).count(), 3);
 }

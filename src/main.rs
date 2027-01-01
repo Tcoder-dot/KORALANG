@@ -9,13 +9,50 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
+  kora init                      create rules.kora
   kora <rules.kora>            check the file
   kora [--as <helper>] <rules.kora> <action> [amount]   can, ask or never?
   kora approve [--as <helper>] <rules.kora> <action> [amount]  prompt for ask rules
+  kora proxy <rules.kora> [options] -- <server command>
+  kora --help | --version
 exit codes: 0 = can / file ok / approved, 2 = ask, 3 = never / declined, 1 = error";
+
+const HELP: &str = "KORA — an early-alpha policy language for AI-agent actions
+
+usage:
+  kora init
+  kora <rules.kora>
+  kora [--as <helper>] <rules.kora> <action> [amount]
+  kora approve [--as <helper>] <rules.kora> <action> [amount]
+  kora proxy <rules.kora> [--as Name] [--amount tool=field]
+    [--to tool=field[,field...]] [--safe tool=field[,field...]] -- <server command>
+
+options:
+  -h, --help       show this help
+  -V, --version    show version
+
+Run `kora init` to create a starter rules.kora without overwriting an existing file.
+In the MCP proxy, only `can` calls are forwarded; `ask` and `never` are blocked.";
+
+const STARTER_RULES: &str = "agent Assistant\n\nread_file can\nwrite_file ask\ndelete_file never\n";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("kora {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if args.first().is_some_and(|arg| arg == "init") {
+        if args.len() != 1 {
+            eprintln!("{USAGE}");
+            return ExitCode::from(1);
+        }
+        return init_rules_file();
+    }
     if args.first().is_some_and(|arg| arg == "proxy") {
         return proxy::run(&args[1..]);
     }
@@ -161,6 +198,35 @@ fn main() -> ExitCode {
     };
     println!("{text}");
     ExitCode::from(code)
+}
+
+fn init_rules_file() -> ExitCode {
+    let path = Path::new("rules.kora");
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            eprintln!("rules.kora already exists; leaving it unchanged");
+            return ExitCode::from(1);
+        }
+        Err(error) => {
+            eprintln!("cannot create rules.kora: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = std::io::Write::write_all(&mut file, STARTER_RULES.as_bytes()) {
+        eprintln!("cannot write rules.kora: {error}");
+        drop(file);
+        if let Err(cleanup_error) = std::fs::remove_file(path) {
+            eprintln!("cannot remove incomplete rules.kora: {cleanup_error}");
+        }
+        return ExitCode::from(1);
+    }
+    println!("created rules.kora");
+    ExitCode::SUCCESS
 }
 
 fn reason_for_result(decision: Decision, reason: Option<String>) -> Option<String> {

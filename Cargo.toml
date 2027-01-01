@@ -7,6 +7,7 @@ license = "MIT"
 description = "Say what an AI agent can do: can, ask, never."
 
 [dependencies]
+idna = "1"
 serde = "1"
 serde_json = "1"
 

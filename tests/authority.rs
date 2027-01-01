@@ -67,7 +67,7 @@ fn rejects_bad_files() {
         "agent A\nx CAN",
         "agent A\nx can ask",
         "agent A\nagent B",
-        "agent A\nre-ad can",
+        "agent A\nre@ad can",
         "agent A\ngood can\nbroken",
         "agent A\nrefund can 50, ask 50",
         "agent A\nrefund can 51, ask 50",
@@ -82,4 +82,115 @@ fn rejects_bad_files() {
 fn handles_windows_files() {
     let r = parse("\u{feff}agent A\r\nread can\r\n").unwrap();
     assert_eq!(r.decide("read"), Decision::Can);
+}
+
+#[test]
+fn accepts_mcp_action_names_with_dots_and_hyphens() {
+    let rules = parse("agent Assistant\nfilesystem.read-file can\n").unwrap();
+    assert_eq!(rules.decide("filesystem.read-file"), Decision::Can);
+}
+
+#[test]
+fn evaluates_recipient_rules_and_requires_every_recipient_to_match() {
+    let rules =
+        parse("agent MailAgent\nsend_email can to @acme.com, ask to bob@other.com\n").unwrap();
+    assert!(rules.requires_recipients("send_email"));
+    assert_eq!(
+        rules.decide_with_recipients("send_email", &["alice@acme.com".to_string()]),
+        Decision::Can
+    );
+    assert_eq!(
+        rules.decide_with_recipients("send_email", &["bob@other.com".to_string()]),
+        Decision::Ask
+    );
+    assert_eq!(
+        rules.decide_with_recipients(
+            "send_email",
+            &["alice@acme.com".to_string(), "bob@other.com".to_string()]
+        ),
+        Decision::Ask
+    );
+    assert_eq!(
+        rules.decide_with_recipients(
+            "send_email",
+            &[
+                "alice@acme.com".to_string(),
+                "eve@elsewhere.test".to_string()
+            ]
+        ),
+        Decision::Never
+    );
+    assert_eq!(
+        rules.decide_with_recipients("send_email", &["alice@sub.acme.com".to_string()]),
+        Decision::Never
+    );
+    assert_eq!(
+        rules.decide_with_recipients("send_email", &["ALICE@ACME.COM".to_string()]),
+        Decision::Can
+    );
+    assert_eq!(
+        rules.decide_with_recipients("send_email", &[]),
+        Decision::Never
+    );
+    assert_eq!(rules.decide("send_email"), Decision::Never);
+    assert_eq!(
+        rules.decide_with_amount("send_email", Some(1)),
+        Decision::Never
+    );
+}
+
+#[test]
+fn rejects_malformed_recipient_rules_and_helper_recipient_rules() {
+    for bad in [
+        "agent A\nsend can to a%evil.com@acme.com\n",
+        "agent A\nsend can to a@evil.com@acme.com\n",
+        "agent A\nsend can to a@acme.com.\n",
+        "agent A\nsend can to \"a\"@acme.com\n",
+        "agent A\nsend can to a..b@acme.com\n",
+        "agent A\nsend can to a@acme.com,\n",
+        "agent A\nsend can to a@acme.com ask to b@acme.com\n",
+        "agent A\nsend can to a@acme.com\nsend never\n",
+        "agent A\nsend can 10 to a@acme.com\n",
+        "agent A\nsend can to a@acme.com\n  helper Intern\n    send can to a@acme.com\n",
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn canonicalizes_idna_domains_without_matching_lookalikes() {
+    let rules = parse("agent A\nsend can to @bücher.example\n").unwrap();
+    assert_eq!(
+        rules.decide_with_recipients("send", &["a@xn--bcher-kva.example".to_string()]),
+        Decision::Can
+    );
+    assert_eq!(
+        rules.decide_with_recipients("send", &["a@bucher.example".to_string()]),
+        Decision::Never
+    );
+}
+
+#[test]
+fn recipient_rule_typos_keep_the_recipient_rule_shape_in_the_example() {
+    let error = parse("agent A\nsend_email can to @acme.com, aks to bob@other.com\n").unwrap_err();
+    assert!(error.message.contains("Did you mean \"ask\"?"));
+    assert_eq!(
+        error.example,
+        "send_email can to @acme.com, ask to bob@other.com"
+    );
+}
+
+#[test]
+fn overlapping_recipient_clauses_take_the_most_restrictive_decision() {
+    let rules =
+        parse("agent A\nsend can to @acme.com, ask to alice@acme.com, never to blocked@acme.com\n")
+            .unwrap();
+    assert_eq!(
+        rules.decide_with_recipients("send", &["alice@acme.com".to_string()]),
+        Decision::Ask
+    );
+    assert_eq!(
+        rules.decide_with_recipients("send", &["blocked@acme.com".to_string()]),
+        Decision::Never
+    );
 }

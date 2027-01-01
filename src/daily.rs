@@ -1,4 +1,4 @@
-use super::valid_name;
+use super::{valid_action_name, valid_name};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -214,7 +214,7 @@ fn read_totals(path: &Path, day: u64) -> io::Result<StoredTotals> {
                 let amount = amount
                     .parse::<u64>()
                     .map_err(|_| io::Error::other("corrupt totals file entry"))?;
-                if !valid_name(action) || totals.actions.contains_key(*action) {
+                if !valid_action_name(action) || totals.actions.contains_key(*action) {
                     return Err(io::Error::other("corrupt totals file entry"));
                 }
                 totals.actions.insert((*action).to_string(), amount);
@@ -224,7 +224,10 @@ fn read_totals(path: &Path, day: u64) -> io::Result<StoredTotals> {
                     .parse::<u64>()
                     .map_err(|_| io::Error::other("corrupt totals file entry"))?;
                 let key = ((*helper).to_string(), (*action).to_string());
-                if !valid_name(helper) || !valid_name(action) || totals.helpers.contains_key(&key) {
+                if !valid_name(helper)
+                    || !valid_action_name(action)
+                    || totals.helpers.contains_key(&key)
+                {
                     return Err(io::Error::other("corrupt totals file entry"));
                 }
                 totals.helpers.insert(key, amount);

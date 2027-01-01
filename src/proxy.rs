@@ -1,4 +1,6 @@
-use koralang::{approve_with_daily_limit_policy_and_reason_as, parse, ApprovalError, Decision};
+use koralang::{
+    approve_with_daily_limit_policy_and_reason_as, parse, ApprovalError, Decision, Rules,
+};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
@@ -9,7 +11,22 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 const USAGE: &str = "usage:
-  kora proxy rules.kora [--as Name] [--amount tool=field] -- <server cmd>";
+  kora proxy rules.kora [--as Name] [--amount tool=field]
+    [--to tool=field[,field...]] [--safe tool=field[,field...]] -- <server cmd>";
+
+struct FieldMapping {
+    action: String,
+    fields: Vec<String>,
+}
+
+struct ProxyArgs {
+    rules_path: String,
+    helper: Option<String>,
+    amount_fields: Vec<(String, String)>,
+    recipient_fields: Vec<FieldMapping>,
+    safe_fields: Vec<FieldMapping>,
+    command: Vec<String>,
+}
 
 enum InputEvent {
     ClientLine(io::Result<String>),
@@ -29,19 +46,23 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn run_inner(args: &[String]) -> io::Result<()> {
-    let (rules_path, helper, amount_fields, command) = parse_args(args)?;
-    let source = std::fs::read_to_string(&rules_path).map_err(|error| {
-        io::Error::other(format!("{rules_path}: cannot read rules file: {error}"))
-    })?;
-    parse(&source).map_err(|error| {
+    let proxy_args = parse_args(args)?;
+    let source = std::fs::read_to_string(&proxy_args.rules_path).map_err(|error| {
         io::Error::other(format!(
-            "{rules_path}, line {}: {}\n  bad line: {}\n  example: {}",
-            error.line, error.message, error.bad_line, error.example
+            "{}: cannot read rules file: {error}",
+            proxy_args.rules_path
         ))
     })?;
+    let rules = parse(&source).map_err(|error| {
+        io::Error::other(format!(
+            "{}, line {}: {}\n  bad line: {}\n  example: {}",
+            proxy_args.rules_path, error.line, error.message, error.bad_line, error.example
+        ))
+    })?;
+    validate_field_mappings(&rules, &proxy_args)?;
 
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
+    let mut child = Command::new(&proxy_args.command[0])
+        .args(&proxy_args.command[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -63,9 +84,12 @@ fn run_inner(args: &[String]) -> io::Result<()> {
         receiver,
         child_stdin,
         &source,
-        &rules_path,
-        helper.as_deref(),
-        &amount_fields,
+        &proxy_args.rules_path,
+        proxy_args.helper.as_deref(),
+        &proxy_args.amount_fields,
+        &proxy_args.recipient_fields,
+        &proxy_args.safe_fields,
+        &rules,
     );
     if result.is_err() {
         let _ = child.kill();
@@ -74,15 +98,15 @@ fn run_inner(args: &[String]) -> io::Result<()> {
     result
 }
 
-fn parse_args(
-    args: &[String],
-) -> io::Result<(String, Option<String>, Vec<(String, String)>, Vec<String>)> {
+fn parse_args(args: &[String]) -> io::Result<ProxyArgs> {
     if args.is_empty() {
         return Err(io::Error::other(USAGE));
     }
     let rules_path = args[0].clone();
     let mut helper = None;
     let mut amount_fields = Vec::new();
+    let mut recipient_fields = Vec::new();
+    let mut safe_fields = Vec::new();
     let mut index = 1;
     while index < args.len() && args[index] != "--" {
         match args[index].as_str() {
@@ -110,18 +134,121 @@ fn parse_args(
                 amount_fields.push((tool.to_string(), field.to_string()));
                 index += 2;
             }
+            "--to" if index + 1 < args.len() => {
+                let mapping = parse_field_mapping(&args[index + 1], "--to")?;
+                if recipient_fields
+                    .iter()
+                    .any(|existing: &FieldMapping| existing.action == mapping.action)
+                {
+                    return Err(io::Error::other(format!(
+                        "duplicate --to mapping for tool \"{}\"",
+                        mapping.action
+                    )));
+                }
+                recipient_fields.push(mapping);
+                index += 2;
+            }
+            "--safe" if index + 1 < args.len() => {
+                let mapping = parse_field_mapping(&args[index + 1], "--safe")?;
+                if safe_fields
+                    .iter()
+                    .any(|existing: &FieldMapping| existing.action == mapping.action)
+                {
+                    return Err(io::Error::other(format!(
+                        "duplicate --safe mapping for tool \"{}\"",
+                        mapping.action
+                    )));
+                }
+                safe_fields.push(mapping);
+                index += 2;
+            }
             _ => return Err(io::Error::other(USAGE)),
         }
     }
     if index >= args.len() || args[index] != "--" || index + 1 >= args.len() {
         return Err(io::Error::other(USAGE));
     }
-    Ok((
+    Ok(ProxyArgs {
         rules_path,
         helper,
         amount_fields,
-        args[index + 1..].to_vec(),
-    ))
+        recipient_fields,
+        safe_fields,
+        command: args[index + 1..].to_vec(),
+    })
+}
+
+fn parse_field_mapping(value: &str, option: &str) -> io::Result<FieldMapping> {
+    let Some((action, fields)) = value.split_once('=') else {
+        return Err(io::Error::other(format!(
+            "invalid {option} mapping \"{value}\"; use tool=field[,field...]"
+        )));
+    };
+    let fields: Vec<_> = fields.split(',').map(str::to_string).collect();
+    if action.is_empty()
+        || fields.is_empty()
+        || fields
+            .iter()
+            .any(|field| field.is_empty() || field.contains('='))
+        || fields.iter().collect::<HashSet<_>>().len() != fields.len()
+        || value.matches('=').count() != 1
+    {
+        return Err(io::Error::other(format!(
+            "invalid {option} mapping \"{value}\"; use tool=field[,field...]"
+        )));
+    }
+    Ok(FieldMapping {
+        action: action.to_string(),
+        fields,
+    })
+}
+
+fn validate_field_mappings(rules: &Rules, args: &ProxyArgs) -> io::Result<()> {
+    for (action, _) in &args.amount_fields {
+        if rules.requires_recipients(action) {
+            return Err(io::Error::other(format!(
+                "amount mappings cannot be combined with --to for \"{action}\""
+            )));
+        }
+    }
+    for mapping in &args.recipient_fields {
+        if !rules.requires_recipients(&mapping.action) {
+            return Err(io::Error::other(format!(
+                "--to mapping for \"{}\" has no recipient rule",
+                mapping.action
+            )));
+        }
+    }
+    for mapping in &args.safe_fields {
+        if !args
+            .recipient_fields
+            .iter()
+            .any(|recipient| recipient.action == mapping.action)
+        {
+            return Err(io::Error::other(format!(
+                "--safe mapping for \"{}\" requires a matching --to mapping",
+                mapping.action
+            )));
+        }
+    }
+    for recipient in &args.recipient_fields {
+        let safe = args
+            .safe_fields
+            .iter()
+            .find(|mapping| mapping.action == recipient.action);
+        if let Some(field) = safe.and_then(|mapping| {
+            mapping
+                .fields
+                .iter()
+                .find(|field| recipient.fields.contains(field))
+        }) {
+            return Err(io::Error::other(format!(
+                "field \"{field}\" for \"{}\" cannot be both --to and --safe",
+                recipient.action
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn spawn_client_reader(sender: Sender<InputEvent>) {
@@ -153,6 +280,9 @@ fn relay(
     rules_path: &str,
     helper: Option<&str>,
     amount_fields: &[(String, String)],
+    recipient_fields: &[FieldMapping],
+    safe_fields: &[FieldMapping],
+    rules: &Rules,
 ) -> io::Result<()> {
     let mut server_input = Some(BufWriter::new(child_stdin));
     let mut stdout = io::BufWriter::new(io::stdout().lock());
@@ -214,8 +344,14 @@ fn relay(
                 }
                 if method == "tools/call" {
                     let id = id.unwrap().clone();
-                    let (tool_name, amount) = match tool_call(&message, amount_fields) {
-                        Ok((tool, amount)) => (tool, amount),
+                    let (tool_name, amount, recipients) = match tool_call(
+                        &message,
+                        amount_fields,
+                        recipient_fields,
+                        safe_fields,
+                        rules,
+                    ) {
+                        Ok(call) => call,
                         Err((tool, reason)) => {
                             log_decision(&tool, "never");
                             write_json(&mut stdout, &tool_error(id, &reason))?;
@@ -224,16 +360,25 @@ fn relay(
                     };
                     let mut input = io::Cursor::new(Vec::<u8>::new());
                     let mut prompt = Vec::new();
-                    let result = approve_with_daily_limit_policy_and_reason_as(
-                        source,
-                        std::path::Path::new(rules_path),
-                        &tool_name,
-                        amount,
-                        &mut input,
-                        &mut prompt,
-                        false,
-                        helper,
-                    );
+                    let result = if let Some(recipients) = recipients {
+                        let decision = if helper.is_some() {
+                            Decision::Never
+                        } else {
+                            rules.decide_with_recipients(&tool_name, &recipients)
+                        };
+                        Ok((decision, decision, None))
+                    } else {
+                        approve_with_daily_limit_policy_and_reason_as(
+                            source,
+                            std::path::Path::new(rules_path),
+                            &tool_name,
+                            amount,
+                            &mut input,
+                            &mut prompt,
+                            false,
+                            helper,
+                        )
+                    };
                     match result {
                         Ok((policy_decision, Decision::Can, _)) => {
                             log_decision(&tool_name, decision_name(policy_decision));
@@ -312,7 +457,10 @@ fn write_to_server(
 fn tool_call(
     message: &Value,
     amount_fields: &[(String, String)],
-) -> Result<(String, Option<u64>), (String, String)> {
+    recipient_fields: &[FieldMapping],
+    safe_fields: &[FieldMapping],
+    rules: &Rules,
+) -> Result<(String, Option<u64>, Option<Vec<String>>), (String, String)> {
     let params = message
         .get("params")
         .and_then(Value::as_object)
@@ -328,6 +476,9 @@ fn tool_call(
         .filter(|name| !name.is_empty())
         .ok_or_else(|| ("<unknown>".to_string(), "missing tool name".to_string()))?
         .to_string();
+    if rules.requires_recipients(&name) {
+        return recipient_tool_call(message, &name, recipient_fields, safe_fields);
+    }
     let mapping = amount_fields.iter().find(|(tool, _)| tool == &name);
     let amount = if let Some((_, field)) = mapping {
         let value = params
@@ -349,7 +500,89 @@ fn tool_call(
     } else {
         None
     };
-    Ok((name, amount))
+    Ok((name, amount, None))
+}
+
+fn recipient_tool_call(
+    message: &Value,
+    name: &str,
+    recipient_fields: &[FieldMapping],
+    safe_fields: &[FieldMapping],
+) -> Result<(String, Option<u64>, Option<Vec<String>>), (String, String)> {
+    let mapping = recipient_fields
+        .iter()
+        .find(|mapping| mapping.action == name)
+        .ok_or_else(|| {
+            (
+                name.to_string(),
+                format!("recipient rule requires --to {name}=field[,field...]"),
+            )
+        })?;
+    let safe = safe_fields.iter().find(|mapping| mapping.action == name);
+    let arguments = message
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("arguments"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            (
+                name.to_string(),
+                "recipient rule requires an arguments object".to_string(),
+            )
+        })?;
+
+    let mut recipients = Vec::new();
+    for (field, value) in arguments {
+        if mapping.fields.contains(field) {
+            match value {
+                Value::String(recipient) if !recipient.is_empty() => {
+                    recipients.push(recipient.clone())
+                }
+                Value::Array(values) => {
+                    for value in values {
+                        match value {
+                            Value::String(recipient) if !recipient.is_empty() => {
+                                recipients.push(recipient.clone())
+                            }
+                            _ => {
+                                return Err((
+                                    name.to_string(),
+                                    format!(
+                                    "recipient field \"{field}\" must contain non-empty strings"
+                                ),
+                                ))
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err((
+                        name.to_string(),
+                        format!("recipient field \"{field}\" must be a string or array of strings"),
+                    ))
+                }
+            }
+        } else if safe.is_some_and(|safe| safe.fields.contains(field)) {
+            if !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+                return Err((
+                    name.to_string(),
+                    format!("safe field \"{field}\" must be a non-null JSON scalar"),
+                ));
+            }
+        } else {
+            return Err((
+                name.to_string(),
+                format!("argument field \"{field}\" is not declared by --to or --safe"),
+            ));
+        }
+    }
+    if recipients.is_empty() {
+        return Err((
+            name.to_string(),
+            "recipient rule requires at least one recipient".to_string(),
+        ));
+    }
+    Ok((name.to_string(), None, Some(recipients)))
 }
 
 fn decision_name(decision: Decision) -> &'static str {

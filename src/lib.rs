@@ -16,6 +16,7 @@ pub enum Decision {
 pub struct Rules {
     pub agent: String,
     actions: HashMap<String, ActionRule>,
+    recipient_actions: HashMap<String, Vec<RecipientClause>>,
     helpers: HashMap<String, HelperRules>,
 }
 
@@ -44,6 +45,18 @@ enum ActionRule {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecipientPattern {
+    Domain(String),
+    Mailbox { local: String, domain: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecipientClause {
+    decision: Decision,
+    pattern: RecipientPattern,
+}
+
 impl Rules {
     /// Unlisted actions are always blocked. Limited rules require an amount.
     pub fn decide(&self, action: &str) -> Decision {
@@ -52,10 +65,51 @@ impl Rules {
 
     /// Evaluate an action with an optional non-negative whole-number amount.
     pub fn decide_with_amount(&self, action: &str, amount: Option<u64>) -> Decision {
+        if self.recipient_actions.contains_key(action) {
+            return Decision::Never;
+        }
         if self.daily_limit(action).is_some() {
             return Decision::Never;
         }
         self.decide_without_daily_limit(action, amount)
+    }
+
+    /// Evaluate a recipient-scoped action against every supplied recipient.
+    /// An empty, malformed, or unlisted recipient set is denied.
+    pub fn decide_with_recipients(&self, action: &str, recipients: &[String]) -> Decision {
+        let Some(clauses) = self.recipient_actions.get(action) else {
+            return Decision::Never;
+        };
+        if recipients.is_empty() {
+            return Decision::Never;
+        }
+
+        recipients
+            .iter()
+            .map(|recipient| {
+                let Ok(recipient) = parse_mailbox(recipient) else {
+                    return Decision::Never;
+                };
+                let mut matched = false;
+                let mut decision = Decision::Can;
+                for clause in clauses {
+                    if clause_matches(&clause.pattern, &recipient) {
+                        matched = true;
+                        decision = less_permissive(decision, clause.decision);
+                    }
+                }
+                if matched {
+                    decision
+                } else {
+                    Decision::Never
+                }
+            })
+            .fold(Decision::Can, less_permissive)
+    }
+
+    /// Whether this action requires recipient data rather than an amount.
+    pub fn requires_recipients(&self, action: &str) -> bool {
+        self.recipient_actions.contains_key(action)
     }
 
     fn decide_without_daily_limit(&self, action: &str, amount: Option<u64>) -> Decision {
@@ -121,6 +175,12 @@ fn valid_name(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn valid_action_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 /// Any error rejects the whole file, so a broken file allows nothing.
 pub fn parse(source: &str) -> Result<Rules, Error> {
     parse_inner(source).map_err(|mut error| {
@@ -159,6 +219,7 @@ pub fn parse(source: &str) -> Result<Rules, Error> {
 fn parse_inner(source: &str) -> Result<Rules, Error> {
     let mut agent: Option<String> = None;
     let mut actions = HashMap::new();
+    let mut recipient_actions = HashMap::new();
     let mut action_lines = HashMap::new();
     let mut helpers = HashMap::new();
     let mut current_helper: Option<String> = None;
@@ -239,13 +300,18 @@ fn parse_inner(source: &str) -> Result<Rules, Error> {
             return err(line, "only one agent per file");
         }
         let action = words[0];
-        if !valid_name(action) {
+        if !valid_action_name(action) {
             return err(
                 line,
                 format!("\"{action}\" is not a valid action name (use letters, numbers and _)"),
             );
         }
-        let rule = parse_rule(&words, line)?;
+        let recipient_rule = words.get(2) == Some(&"to");
+        let rule = if recipient_rule {
+            ActionRule::Plain(Decision::Never)
+        } else {
+            parse_rule(&words, line)?
+        };
         if let Some(first) = action_lines.insert(action.to_string(), line) {
             return err(
                 line,
@@ -253,6 +319,9 @@ fn parse_inner(source: &str) -> Result<Rules, Error> {
             );
         }
         actions.insert(action.to_string(), rule);
+        if recipient_rule {
+            recipient_actions.insert(action.to_string(), parse_recipient_rule(&words, line)?);
+        }
     }
 
     let agent = match agent {
@@ -279,6 +348,7 @@ fn parse_inner(source: &str) -> Result<Rules, Error> {
     Ok(Rules {
         agent,
         actions,
+        recipient_actions,
         helpers,
     })
 }
@@ -290,12 +360,18 @@ fn parse_and_insert_rule(
     line: usize,
 ) -> Result<(), Error> {
     let action = words[0];
-    if !valid_name(action) {
+    if !valid_action_name(action) {
         return err(
             line,
             format!(
                 "helper {helper_name}: \"{action}\" is not a valid action name (use letters, numbers and _)"
             ),
+        );
+    }
+    if words.get(2) == Some(&"to") {
+        return err(
+            line,
+            format!("helper {helper_name}: recipient rules are not supported for helpers"),
         );
     }
     let rule = parse_rule(words, line).map_err(|mut error| {
@@ -417,6 +493,153 @@ fn parse_rule(words: &[&str], line: usize) -> Result<ActionRule, Error> {
             )
         }
     })
+}
+
+fn parse_recipient_rule(words: &[&str], line: usize) -> Result<Vec<RecipientClause>, Error> {
+    let mut clauses = Vec::new();
+    let mut index = 1;
+    loop {
+        let decision_index = index;
+        let decision_word = words
+            .get(index)
+            .ok_or_else(|| rule_error(line, "expected can, ask, or never to recipient"))?;
+        let decision = parse_decision(decision_word, line).map_err(|mut error| {
+            if let Some(suggestion) = decision_suggestion(decision_word) {
+                error.example = words
+                    .iter()
+                    .enumerate()
+                    .map(|(word_index, word)| {
+                        if word_index == decision_index {
+                            suggestion
+                        } else {
+                            word
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+            error
+        })?;
+        index += 1;
+        if words.get(index) != Some(&"to") {
+            return err(line, "write a recipient clause as: can to <recipient>");
+        }
+        index += 1;
+        let raw_pattern = words
+            .get(index)
+            .ok_or_else(|| rule_error(line, "recipient is missing after to"))?;
+        let (pattern, has_separator) = match raw_pattern.strip_suffix(',') {
+            Some(pattern) => (pattern, true),
+            None => (*raw_pattern, false),
+        };
+        if pattern.is_empty() || pattern.contains(',') {
+            return err(line, "write one recipient per clause");
+        }
+        clauses.push(RecipientClause {
+            decision,
+            pattern: parse_recipient_pattern(pattern, line)?,
+        });
+        index += 1;
+        if index == words.len() {
+            if has_separator {
+                return err(line, "a recipient clause cannot end with a comma");
+            }
+            return Ok(clauses);
+        }
+        if !has_separator {
+            return err(line, "separate recipient clauses with a comma");
+        }
+    }
+}
+
+fn rule_error(line: usize, message: &str) -> Error {
+    Error {
+        line,
+        message: message.to_string(),
+        bad_line: String::new(),
+        example: String::new(),
+    }
+}
+
+fn parse_recipient_pattern(value: &str, line: usize) -> Result<RecipientPattern, Error> {
+    if let Some(domain) = value.strip_prefix('@') {
+        return Ok(RecipientPattern::Domain(parse_domain(domain, line)?));
+    }
+    let Some((local, domain)) = value.split_once('@') else {
+        return err(line, format!("invalid recipient \"{value}\""));
+    };
+    if domain.contains('@') || !valid_local_part(local) {
+        return err(line, format!("invalid recipient \"{value}\""));
+    }
+    Ok(RecipientPattern::Mailbox {
+        local: local.to_string(),
+        domain: parse_domain(domain, line)?,
+    })
+}
+
+fn parse_mailbox(value: &str) -> Result<RecipientPattern, ()> {
+    if !value.is_ascii() {
+        return Err(());
+    }
+    let Some((local, domain)) = value.split_once('@') else {
+        return Err(());
+    };
+    if domain.contains('@') || !valid_local_part(local) {
+        return Err(());
+    }
+    let domain = parse_domain(domain, 0).map_err(|_| ())?;
+    Ok(RecipientPattern::Mailbox {
+        local: local.to_string(),
+        domain,
+    })
+}
+
+fn valid_local_part(local: &str) -> bool {
+    !local.is_empty()
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn parse_domain(value: &str, line: usize) -> Result<String, Error> {
+    if value.is_empty() || value.ends_with('.') {
+        return err(line, format!("invalid recipient domain \"{value}\""));
+    }
+    let domain = idna::domain_to_ascii(value)
+        .map_err(|_| rule_error(line, &format!("invalid recipient domain \"{value}\"")))?;
+    if domain.len() > 253
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return err(line, format!("invalid recipient domain \"{value}\""));
+    }
+    Ok(domain.to_ascii_lowercase())
+}
+
+fn clause_matches(pattern: &RecipientPattern, recipient: &RecipientPattern) -> bool {
+    match (pattern, recipient) {
+        (RecipientPattern::Domain(expected), RecipientPattern::Mailbox { domain, .. }) => {
+            expected == domain
+        }
+        (
+            RecipientPattern::Mailbox {
+                local: expected_local,
+                domain: expected_domain,
+            },
+            RecipientPattern::Mailbox { local, domain },
+        ) => expected_local == local && expected_domain == domain,
+        _ => false,
+    }
 }
 
 fn rule_typo(words: &[&str]) -> Option<(usize, &'static str)> {
