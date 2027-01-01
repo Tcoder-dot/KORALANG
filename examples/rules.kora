@@ -4,3 +4,6 @@ read_email   can
 send_email   ask
 delete_files never
 refund can 50, ask 500
+
+  helper Intern
+    refund can 20, ask 100

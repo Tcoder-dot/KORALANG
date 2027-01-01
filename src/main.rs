@@ -1,6 +1,6 @@
 use koralang::{
-    approve_with_daily_limit_and_reason, decide_with_daily_limit_and_reason, parse, ApprovalError,
-    Decision, Error,
+    approve_with_daily_limit_and_reason_as, decide_with_daily_limit_and_reason_as, parse,
+    ApprovalError, Decision, Error,
 };
 use std::io::{self, IsTerminal};
 use std::path::Path;
@@ -8,36 +8,64 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   kora <rules.kora>            check the file
-  kora <rules.kora> <action> [amount]   can, ask or never?
-  kora approve <rules.kora> <action> [amount]  prompt for ask rules
+  kora [--as <helper>] <rules.kora> <action> [amount]   can, ask or never?
+  kora approve [--as <helper>] <rules.kora> <action> [amount]  prompt for ask rules
 exit codes: 0 = can / file ok / approved, 2 = ask, 3 = never / declined, 1 = error";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     let is_approval = args.first().is_some_and(|arg| arg == "approve");
-    if args.is_empty()
-        || (is_approval && !(3..=4).contains(&args.len()))
-        || (!is_approval && args.len() > 3)
+    if is_approval {
+        args.remove(0);
+    }
+    let mut helper = None;
+    let mut positional = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--as" {
+            if helper.is_some() || index + 1 >= args.len() {
+                eprintln!("{USAGE}");
+                return ExitCode::from(1);
+            }
+            helper = Some(args[index + 1].clone());
+            index += 2;
+        } else {
+            positional.push(args[index].clone());
+            index += 1;
+        }
+    }
+    if (is_approval && !(2..=3).contains(&positional.len()))
+        || (!is_approval && positional.len() > 3)
+        || positional.is_empty()
+        || (helper.is_some() && !is_approval && positional.len() == 1)
     {
         eprintln!("{USAGE}");
         return ExitCode::from(1);
     }
     let (path, action, amount_arg) = if is_approval {
-        (&args[1], Some(&args[2]), args.get(3))
+        (&positional[0], Some(&positional[1]), positional.get(2))
     } else {
-        (&args[0], args.get(1), args.get(2))
+        (&positional[0], positional.get(1), positional.get(2))
     };
     let amount = match amount_arg.map(|value| parse_amount(value)).transpose() {
         Ok(amount) => amount,
         Err(message) => {
-            eprintln!("{message}");
+            if let Some(helper) = &helper {
+                eprintln!("helper {helper}: {message}");
+            } else {
+                eprintln!("{message}");
+            }
             return ExitCode::from(1);
         }
     };
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("{path}: cannot read file: {e}");
+            if let Some(helper) = &helper {
+                eprintln!("{path}: helper {helper}: cannot read file: {e}");
+            } else {
+                eprintln!("{path}: cannot read file: {e}");
+            }
             return ExitCode::from(1);
         }
     };
@@ -45,7 +73,7 @@ fn main() -> ExitCode {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stdin_is_terminal = stdin.is_terminal();
-        return match approve_with_daily_limit_and_reason(
+        return match approve_with_daily_limit_and_reason_as(
             &source,
             Path::new(path),
             action.expect("approval command requires an action"),
@@ -53,6 +81,7 @@ fn main() -> ExitCode {
             &mut stdin.lock(),
             &mut stdout.lock(),
             stdin_is_terminal,
+            helper.as_deref(),
         ) {
             Ok((decision, reason)) => {
                 if let Some(reason) = reason_for_result(decision, reason) {
@@ -64,15 +93,19 @@ fn main() -> ExitCode {
                 }
             }
             Err(ApprovalError::Rules(e)) => {
-                report_rules_error(path, e);
+                report_rules_error(path, helper.as_deref(), e);
                 ExitCode::from(1)
             }
             Err(ApprovalError::Daily(e)) => {
-                eprintln!("{path}: cannot enforce daily limit: {e}");
+                report_runtime_error(path, helper.as_deref(), "cannot enforce daily limit", e);
                 ExitCode::from(3)
             }
             Err(ApprovalError::Io(e)) => {
-                eprintln!("cannot display approval prompt: {e}");
+                if let Some(helper) = &helper {
+                    eprintln!("helper {helper}: cannot display approval prompt: {e}");
+                } else {
+                    eprintln!("cannot display approval prompt: {e}");
+                }
                 ExitCode::from(1)
             }
         };
@@ -81,29 +114,38 @@ fn main() -> ExitCode {
         let rules = match parse(&source) {
             Ok(r) => r,
             Err(e) => {
-                report_rules_error(path, e);
+                report_rules_error(path, helper.as_deref(), e);
                 return ExitCode::from(1);
             }
         };
         println!("ok: agent {} has {} rule(s)", rules.agent, rules.len());
         return ExitCode::SUCCESS;
     };
-    let (decision, reason) =
-        match decide_with_daily_limit_and_reason(&source, Path::new(path), action, amount) {
-            Ok(result) => result,
-            Err(ApprovalError::Rules(e)) => {
-                report_rules_error(path, e);
-                return ExitCode::from(1);
-            }
-            Err(ApprovalError::Daily(e)) => {
-                eprintln!("{path}: cannot enforce daily limit: {e}");
-                return ExitCode::from(3);
-            }
-            Err(ApprovalError::Io(e)) => {
+    let (decision, reason) = match decide_with_daily_limit_and_reason_as(
+        &source,
+        Path::new(path),
+        action,
+        amount,
+        helper.as_deref(),
+    ) {
+        Ok(result) => result,
+        Err(ApprovalError::Rules(e)) => {
+            report_rules_error(path, helper.as_deref(), e);
+            return ExitCode::from(1);
+        }
+        Err(ApprovalError::Daily(e)) => {
+            report_runtime_error(path, helper.as_deref(), "cannot enforce daily limit", e);
+            return ExitCode::from(3);
+        }
+        Err(ApprovalError::Io(e)) => {
+            if let Some(helper) = &helper {
+                eprintln!("helper {helper}: cannot display approval prompt: {e}");
+            } else {
                 eprintln!("cannot display approval prompt: {e}");
-                return ExitCode::from(1);
             }
-        };
+            return ExitCode::from(1);
+        }
+    };
     if let Some(reason) = reason {
         eprintln!("{reason}");
     }
@@ -123,11 +165,26 @@ fn reason_for_result(decision: Decision, reason: Option<String>) -> Option<Strin
     }
 }
 
-fn report_rules_error(path: &str, error: Error) {
-    eprintln!(
-        "{path}, line {}: {}\n  bad line: {}\n  example: {}",
-        error.line, error.message, error.bad_line, error.example
-    );
+fn report_rules_error(path: &str, helper: Option<&str>, error: Error) {
+    if let Some(helper) = helper {
+        eprintln!(
+            "{path}, helper {helper}, line {}: {}\n  bad line: {}\n  example: {}",
+            error.line, error.message, error.bad_line, error.example
+        );
+    } else {
+        eprintln!(
+            "{path}, line {}: {}\n  bad line: {}\n  example: {}",
+            error.line, error.message, error.bad_line, error.example
+        );
+    }
+}
+
+fn report_runtime_error(path: &str, helper: Option<&str>, message: &str, error: std::io::Error) {
+    if let Some(helper) = helper {
+        eprintln!("{path}: helper {helper}: {message}: {error}");
+    } else {
+        eprintln!("{path}: {message}: {error}");
+    }
 }
 
 fn parse_amount(value: &str) -> Result<u64, String> {

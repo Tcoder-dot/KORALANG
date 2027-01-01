@@ -45,6 +45,30 @@ A cap can also limit an otherwise unbounded `can` rule:
 
     refund can 100 a day
 
+## Delegation
+
+Define a helper by indenting its declaration and rules beneath the parent:
+
+    agent Boss
+    refund can 50, ask 500, 200 a day
+      helper Intern
+        refund can 20, ask 100
+
+A helper can use only actions it lists. Each helper rule must be no more
+permissive than the matching parent rule; KORA rejects unknown actions,
+escalated limits or decisions, duplicate helpers, nested helpers, and incorrect
+helper indentation. A helper without its own daily cap still uses the parent's
+cap. Automatic approvals made as a helper count against both the parent's cap
+and that helper's cap, recorded together under the rules file's lock.
+
+Select a helper when checking or approving an action:
+
+    cargo run -- --as Intern examples/rules.kora refund 20
+    cargo run -- approve --as Intern examples/rules.kora refund 20
+
+Without `--as`, checks and approvals continue to use the parent rules.
+An unknown helper returns `never`.
+
 ## Try it (needs Rust: https://rustup.rs)
 
     cargo test

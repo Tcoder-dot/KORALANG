@@ -22,6 +22,7 @@ pub(super) struct TotalsLock {
     totals_path: PathBuf,
     day: u64,
     totals: HashMap<String, u64>,
+    helper_totals: HashMap<(String, String), u64>,
 }
 
 impl TotalsLock {
@@ -55,8 +56,9 @@ impl TotalsLock {
             totals_path,
             day,
             totals: HashMap::new(),
+            helper_totals: HashMap::new(),
         };
-        lock.totals = read_totals(&lock.totals_path, day).map_err(|error| {
+        let totals = read_totals(&lock.totals_path, day).map_err(|error| {
             file_error(
                 &lock.totals_path,
                 "cannot read totals file",
@@ -64,6 +66,8 @@ impl TotalsLock {
                 error,
             )
         })?;
+        lock.totals = totals.actions;
+        lock.helper_totals = totals.helpers;
         Ok(lock)
     }
 
@@ -71,17 +75,73 @@ impl TotalsLock {
         self.totals.get(action).copied().unwrap_or(0)
     }
 
+    pub(super) fn helper_used(&self, helper: &str, action: &str) -> u64 {
+        self.helper_totals
+            .get(&(helper.to_string(), action.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(super) fn record(&mut self, action: &str, amount: u64) -> io::Result<()> {
-        let total = self.used(action).checked_add(amount).ok_or_else(|| {
-            file_error(
-                &self.totals_path,
-                "cannot update totals file",
-                "check the existing total and requested amount",
-                io::Error::other("daily total overflow"),
+        self.record_approval(action, amount, true, None, false)
+    }
+
+    pub(super) fn record_approval(
+        &mut self,
+        action: &str,
+        amount: u64,
+        record_parent: bool,
+        helper: Option<&str>,
+        record_helper: bool,
+    ) -> io::Result<()> {
+        let parent_total = if record_parent {
+            Some(self.used(action).checked_add(amount).ok_or_else(|| {
+                file_error(
+                    &self.totals_path,
+                    "cannot update totals file",
+                    "check the existing total and requested amount",
+                    io::Error::other("daily total overflow"),
+                )
+            })?)
+        } else {
+            None
+        };
+        let helper_key = helper
+            .filter(|_| record_helper)
+            .map(|helper| (helper.to_string(), action.to_string()));
+        let helper_total = if let Some(key) = &helper_key {
+            Some(
+                self.helper_totals
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(amount)
+                    .ok_or_else(|| {
+                        file_error(
+                            &self.totals_path,
+                            "cannot update totals file",
+                            "check the existing total and requested amount",
+                            io::Error::other("daily total overflow"),
+                        )
+                    })?,
             )
-        })?;
-        self.totals.insert(action.to_string(), total);
-        write_totals(&self.totals_path, self.day, &self.totals).map_err(|error| {
+        } else {
+            None
+        };
+
+        if let Some(total) = parent_total {
+            self.totals.insert(action.to_string(), total);
+        }
+        if let (Some(key), Some(total)) = (helper_key, helper_total) {
+            self.helper_totals.insert(key, total);
+        }
+        write_totals(
+            &self.totals_path,
+            self.day,
+            &self.totals,
+            &self.helper_totals,
+        )
+        .map_err(|error| {
             file_error(
                 &self.totals_path,
                 "cannot write totals file",
@@ -117,10 +177,20 @@ fn appended_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn read_totals(path: &Path, day: u64) -> io::Result<HashMap<String, u64>> {
+struct StoredTotals {
+    actions: HashMap<String, u64>,
+    helpers: HashMap<(String, String), u64>,
+}
+
+fn read_totals(path: &Path, day: u64) -> io::Result<StoredTotals> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(StoredTotals {
+                actions: HashMap::new(),
+                helpers: HashMap::new(),
+            })
+        }
         Err(error) => return Err(error),
     };
     let mut lines = contents.lines();
@@ -133,27 +203,51 @@ fn read_totals(path: &Path, day: u64) -> io::Result<HashMap<String, u64>> {
             "totals file is dated after the current UTC day",
         ));
     }
-    let mut totals = HashMap::new();
+    let mut totals = StoredTotals {
+        actions: HashMap::new(),
+        helpers: HashMap::new(),
+    };
     for line in lines {
-        let mut fields = line.split_whitespace();
-        let action = fields.next().unwrap_or_default();
-        let amount = fields
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| io::Error::other("corrupt totals file entry"))?;
-        if !valid_name(action) || fields.next().is_some() || totals.contains_key(action) {
-            return Err(io::Error::other("corrupt totals file entry"));
+        let fields: Vec<_> = line.split_whitespace().collect();
+        match fields.as_slice() {
+            [action, amount] => {
+                let amount = amount
+                    .parse::<u64>()
+                    .map_err(|_| io::Error::other("corrupt totals file entry"))?;
+                if !valid_name(action) || totals.actions.contains_key(*action) {
+                    return Err(io::Error::other("corrupt totals file entry"));
+                }
+                totals.actions.insert((*action).to_string(), amount);
+            }
+            ["helper", helper, action, amount] => {
+                let amount = amount
+                    .parse::<u64>()
+                    .map_err(|_| io::Error::other("corrupt totals file entry"))?;
+                let key = ((*helper).to_string(), (*action).to_string());
+                if !valid_name(helper) || !valid_name(action) || totals.helpers.contains_key(&key) {
+                    return Err(io::Error::other("corrupt totals file entry"));
+                }
+                totals.helpers.insert(key, amount);
+            }
+            _ => return Err(io::Error::other("corrupt totals file entry")),
         }
-        totals.insert(action.to_string(), amount);
     }
     if stored_day == day {
         Ok(totals)
     } else {
-        Ok(HashMap::new())
+        Ok(StoredTotals {
+            actions: HashMap::new(),
+            helpers: HashMap::new(),
+        })
     }
 }
 
-fn write_totals(path: &Path, day: u64, totals: &HashMap<String, u64>) -> io::Result<()> {
+fn write_totals(
+    path: &Path,
+    day: u64,
+    totals: &HashMap<String, u64>,
+    helper_totals: &HashMap<(String, String), u64>,
+) -> io::Result<()> {
     let temporary_path = appended_path(
         path,
         &format!(
@@ -172,6 +266,11 @@ fn write_totals(path: &Path, day: u64, totals: &HashMap<String, u64>) -> io::Res
         actions.sort_unstable_by_key(|(action, _)| action.as_str());
         for (action, amount) in actions {
             writeln!(file, "{action} {amount}")?;
+        }
+        let mut helpers: Vec<_> = helper_totals.iter().collect();
+        helpers.sort_unstable_by_key(|((helper, action), _)| (helper.as_str(), action.as_str()));
+        for ((helper, action), amount) in helpers {
+            writeln!(file, "helper {helper} {action} {amount}")?;
         }
         file.sync_all()?;
         drop(file);
