@@ -34,7 +34,8 @@ do not count toward the cap. Only `kora approve` records automatic approvals;
 plain checks read the total without changing it. Totals are kept beside the
 rules file in a `<rules-file>.kora-totals` file, protected by a lock and
 atomically updated. Anyone who can edit or delete that totals file can alter or
-reset the cap. Totals and lock files are ignored by Git.
+reset the cap. Copying a rules file starts with a fresh daily total because its
+totals are stored beside that file. Totals and lock files are ignored by Git.
 
 A rule without an ask limit never asks after the daily cap is reached:
 

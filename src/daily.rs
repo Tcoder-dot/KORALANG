@@ -33,15 +33,37 @@ impl TotalsLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&lock_path)?;
-        lock_file.lock()?;
+            .open(&lock_path)
+            .map_err(|error| {
+                file_error(
+                    &lock_path,
+                    "cannot open lock file",
+                    "check that its directory exists and is writable",
+                    error,
+                )
+            })?;
+        lock_file.lock().map_err(|error| {
+            file_error(
+                &lock_path,
+                "cannot lock file",
+                "check file permissions and whether the filesystem supports locks",
+                error,
+            )
+        })?;
         let mut lock = Self {
             _lock_file: lock_file,
             totals_path,
             day,
             totals: HashMap::new(),
         };
-        lock.totals = read_totals(&lock.totals_path, day)?;
+        lock.totals = read_totals(&lock.totals_path, day).map_err(|error| {
+            file_error(
+                &lock.totals_path,
+                "cannot read totals file",
+                "check its format and read permissions; do not delete it just to reset the cap",
+                error,
+            )
+        })?;
         Ok(lock)
     }
 
@@ -50,17 +72,43 @@ impl TotalsLock {
     }
 
     pub(super) fn record(&mut self, action: &str, amount: u64) -> io::Result<()> {
-        let total = self
-            .used(action)
-            .checked_add(amount)
-            .ok_or_else(|| io::Error::other("daily total overflow"))?;
+        let total = self.used(action).checked_add(amount).ok_or_else(|| {
+            file_error(
+                &self.totals_path,
+                "cannot update totals file",
+                "check the existing total and requested amount",
+                io::Error::other("daily total overflow"),
+            )
+        })?;
         self.totals.insert(action.to_string(), total);
-        write_totals(&self.totals_path, self.day, &self.totals)
+        write_totals(&self.totals_path, self.day, &self.totals).map_err(|error| {
+            file_error(
+                &self.totals_path,
+                "cannot write totals file",
+                "check write permissions and available disk space",
+                error,
+            )
+        })
     }
 
     pub(super) fn release(self) -> io::Result<()> {
-        self._lock_file.unlock()
+        let lock_path = appended_path(&self.totals_path, ".lock");
+        self._lock_file.unlock().map_err(|error| {
+            file_error(
+                &lock_path,
+                "cannot unlock file",
+                "check file permissions and filesystem health",
+                error,
+            )
+        })
     }
+}
+
+fn file_error(path: &Path, operation: &str, guidance: &str, error: io::Error) -> io::Error {
+    io::Error::other(format!(
+        "{operation} {}: {error}; {guidance}",
+        path.display()
+    ))
 }
 
 fn appended_path(path: &Path, suffix: &str) -> PathBuf {

@@ -1,4 +1,7 @@
-use koralang::{approve_with_daily_limit, decide_with_daily_limit, parse, ApprovalError, Decision};
+use koralang::{
+    approve_with_daily_limit_and_reason, decide_with_daily_limit_and_reason, parse, ApprovalError,
+    Decision, Error,
+};
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::ExitCode;
@@ -42,7 +45,7 @@ fn main() -> ExitCode {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stdin_is_terminal = stdin.is_terminal();
-        return match approve_with_daily_limit(
+        return match approve_with_daily_limit_and_reason(
             &source,
             Path::new(path),
             action.expect("approval command requires an action"),
@@ -51,10 +54,17 @@ fn main() -> ExitCode {
             &mut stdout.lock(),
             stdin_is_terminal,
         ) {
-            Ok(Decision::Can) => ExitCode::SUCCESS,
-            Ok(Decision::Ask | Decision::Never) => ExitCode::from(3),
+            Ok((decision, reason)) => {
+                if let Some(reason) = reason_for_result(decision, reason) {
+                    eprintln!("{reason}");
+                }
+                match decision {
+                    Decision::Can => ExitCode::SUCCESS,
+                    Decision::Ask | Decision::Never => ExitCode::from(3),
+                }
+            }
             Err(ApprovalError::Rules(e)) => {
-                eprintln!("{path}, line {}: {}", e.line, e.message);
+                report_rules_error(path, e);
                 ExitCode::from(1)
             }
             Err(ApprovalError::Daily(e)) => {
@@ -71,28 +81,32 @@ fn main() -> ExitCode {
         let rules = match parse(&source) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("{path}, line {}: {}", e.line, e.message);
+                report_rules_error(path, e);
                 return ExitCode::from(1);
             }
         };
         println!("ok: agent {} has {} rule(s)", rules.agent, rules.len());
         return ExitCode::SUCCESS;
     };
-    let decision = match decide_with_daily_limit(&source, Path::new(path), action, amount) {
-        Ok(decision) => decision,
-        Err(ApprovalError::Rules(e)) => {
-            eprintln!("{path}, line {}: {}", e.line, e.message);
-            return ExitCode::from(1);
-        }
-        Err(ApprovalError::Daily(e)) => {
-            eprintln!("{path}: cannot enforce daily limit: {e}");
-            return ExitCode::from(3);
-        }
-        Err(ApprovalError::Io(e)) => {
-            eprintln!("cannot display approval prompt: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    let (decision, reason) =
+        match decide_with_daily_limit_and_reason(&source, Path::new(path), action, amount) {
+            Ok(result) => result,
+            Err(ApprovalError::Rules(e)) => {
+                report_rules_error(path, e);
+                return ExitCode::from(1);
+            }
+            Err(ApprovalError::Daily(e)) => {
+                eprintln!("{path}: cannot enforce daily limit: {e}");
+                return ExitCode::from(3);
+            }
+            Err(ApprovalError::Io(e)) => {
+                eprintln!("cannot display approval prompt: {e}");
+                return ExitCode::from(1);
+            }
+        };
+    if let Some(reason) = reason {
+        eprintln!("{reason}");
+    }
     let (text, code) = match decision {
         Decision::Can => ("can", 0),
         Decision::Ask => ("ask", 2),
@@ -100,6 +114,20 @@ fn main() -> ExitCode {
     };
     println!("{text}");
     ExitCode::from(code)
+}
+
+fn reason_for_result(decision: Decision, reason: Option<String>) -> Option<String> {
+    match decision {
+        Decision::Ask | Decision::Never => reason,
+        Decision::Can => None,
+    }
+}
+
+fn report_rules_error(path: &str, error: Error) {
+    eprintln!(
+        "{path}, line {}: {}\n  bad line: {}\n  example: {}",
+        error.line, error.message, error.bad_line, error.example
+    );
 }
 
 fn parse_amount(value: &str) -> Result<u64, String> {
@@ -115,7 +143,8 @@ fn parse_amount(value: &str) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_amount;
+    use super::{parse_amount, reason_for_result};
+    use koralang::Decision;
 
     #[test]
     fn parses_only_non_negative_whole_amounts_that_fit() {
@@ -124,5 +153,16 @@ mod tests {
         for invalid in ["", "-1", "1.5", "1x", "18446744073709551616"] {
             assert!(parse_amount(invalid).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn only_ask_and_never_results_report_reasons() {
+        let reason = Some("rule requires approval".to_string());
+        assert_eq!(reason_for_result(Decision::Can, reason.clone()), None);
+        assert_eq!(reason_for_result(Decision::Ask, reason.clone()), reason);
+        assert_eq!(
+            reason_for_result(Decision::Never, Some("not listed".to_string())),
+            Some("not listed".to_string())
+        );
     }
 }
