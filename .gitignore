@@ -2,3 +2,4 @@ target/
 *.kora-totals
 *.kora-totals.lock
 *.kora-totals.tmp.*
+.mcp.json

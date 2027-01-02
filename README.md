@@ -14,7 +14,7 @@ requires preventing access to tools and services that bypass KORA.
 Install Rust 1.89 or newer, then install KORA directly from GitHub:
 
 ```sh
-cargo install --git https://github.com/Tcoder-dot/KORALANG.git
+cargo install --git https://github.com/RICH-IFEANYI/KORALANG.git
 ```
 
 Check the installation:
