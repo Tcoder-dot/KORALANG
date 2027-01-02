@@ -194,3 +194,60 @@ fn overlapping_recipient_clauses_take_the_most_restrictive_decision() {
         Decision::Never
     );
 }
+
+#[test]
+fn optional_rule_version_preserves_legacy_decisions() {
+    let legacy_source = include_str!("../examples/rules.kora");
+    let versioned_source = format!("kora 1\n{legacy_source}");
+    let legacy = parse(legacy_source).unwrap();
+    let versioned = parse(&versioned_source).unwrap();
+
+    assert_eq!(legacy.agent, versioned.agent);
+    assert_eq!(legacy.len(), versioned.len());
+    for (action, amount) in [
+        ("read_email", None),
+        ("send_email", None),
+        ("delete_files", None),
+        ("refund", None),
+        ("refund", Some(0)),
+        ("refund", Some(50)),
+        ("refund", Some(51)),
+        ("refund", Some(500)),
+        ("refund", Some(501)),
+    ] {
+        assert_eq!(
+            legacy.decide_with_amount(action, amount),
+            versioned.decide_with_amount(action, amount),
+            "{action} {amount:?}"
+        );
+    }
+}
+
+#[test]
+fn accepts_only_supported_rule_version_and_rejects_duplicate_headers() {
+    let versioned = parse("# versioned rules\nkora 1\nagent A\nread can\n").unwrap();
+    assert_eq!(versioned.decide("read"), Decision::Can);
+
+    for (source, expected) in [
+        (
+            "kora 2\nagent A\nread can\n",
+            "unsupported rule version \"2\"",
+        ),
+        (
+            "kora 0\nagent A\nread can\n",
+            "unsupported rule version \"0\"",
+        ),
+        (
+            "kora 1\nkora 1\nagent A\nread can\n",
+            "the rule version may be declared only once",
+        ),
+        (
+            "kora 1 extra\nagent A\nread can\n",
+            "version line as: kora 1",
+        ),
+        ("  kora 1\nagent A\nread can\n", "must not be indented"),
+    ] {
+        let error = parse(source).unwrap_err();
+        assert!(error.message.contains(expected), "{source:?}: {error:?}");
+    }
+}

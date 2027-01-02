@@ -218,6 +218,7 @@ pub fn parse(source: &str) -> Result<Rules, Error> {
 
 fn parse_inner(source: &str) -> Result<Rules, Error> {
     let mut agent: Option<String> = None;
+    let mut version_seen = false;
     let mut actions = HashMap::new();
     let mut recipient_actions = HashMap::new();
     let mut action_lines = HashMap::new();
@@ -242,6 +243,22 @@ fn parse_inner(source: &str) -> Result<Rules, Error> {
             continue;
         }
         if agent.is_none() {
+            if words[0] == "kora" {
+                match words.as_slice() {
+                    ["kora", "1"] if version_seen => {
+                        return err(line, "the rule version may be declared only once")
+                    }
+                    ["kora", "1"] if indentation == 0 && !has_leading_tab => {
+                        version_seen = true;
+                        continue;
+                    }
+                    ["kora", "1"] => return err(line, "the version line must not be indented"),
+                    ["kora", version] => {
+                        return err(line, format!("unsupported rule version \"{version}\""))
+                    }
+                    _ => return err(line, "write the version line as: kora 1"),
+                }
+            }
             match words.as_slice() {
                 ["agent", name] if valid_name(name) => agent = Some(name.to_string()),
                 _ => return err(line, "the first line must be: agent <Name>"),

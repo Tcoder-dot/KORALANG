@@ -1,8 +1,9 @@
 # KORA policy specification
 
 **Status:** `to` recipient rules are implemented for 0.2. Section 1 describes
-current KORA behavior. Section 2 specifies recipient rules and proxy
-extraction. Section 3 defers folder rules to a later version.
+current KORA behavior and the optional `kora 1` rule header. Section 2
+specifies recipient rules and proxy extraction. Section 3 defers folder rules
+to a later version.
 
 The words **MUST**, **MUST NOT**, and **SHOULD** describe specification
 requirements. `in` remains a future proposal and is not implemented.
@@ -11,9 +12,18 @@ requirements. `in` remains a future proposal and is not implemented.
 
 ### 1.1 File structure and names
 
-- The first non-empty, non-comment line MUST be `agent <Name>`. A UTF-8 BOM at
-  the beginning of the file is accepted. `#` starts a comment; blank lines and
-  comments are ignored.
+- A UTF-8 BOM at the beginning of the file is accepted. `#` starts a comment;
+  blank lines and comments are ignored.
+- The first non-empty, non-comment line may be `kora 1`; if present, it must
+  be unindented and occur once before the agent declaration. The next
+  non-empty, non-comment line MUST be `agent <Name>`. Unknown versions and
+  malformed version declarations are rejected.
+- Without a `kora 1` line, the first non-empty, non-comment line MUST be
+  `agent <Name>`. This versionless form keeps its existing behavior exactly.
+  There is no migration tool.
+- `kora 1` and versionless files currently have identical rule and decision
+  semantics. The version line may be preceded by blank lines or comments.
+  Version markers are not allowed after the agent declaration.
 - The agent and helper names start with an ASCII letter and contain only
   ASCII letters, digits, or `_`.
 - Action names start with an ASCII letter and contain only ASCII letters,
@@ -24,6 +34,19 @@ requirements. `in` remains a future proposal and is not implemented.
 - Numeric limits are unsigned decimal whole numbers that fit in `u64`.
 
 ### 1.2 Decisions and amounts
+
+For example, both forms below use the same current rule semantics:
+
+```text
+kora 1
+agent Assistant
+read_file can
+```
+
+```text
+agent Assistant
+read_file can
+```
 
 `can` is the most permissive decision, `ask` requires approval, and `never`
 denies. An unlisted action is `never`.
@@ -110,6 +133,9 @@ lock.
   outside the checked boundary.
 
 ## 2. Recipient rules for 0.2
+
+The optional `kora 1` line can be used with any current rule, including `to`.
+Its absence does not change parsing or decisions for existing files.
 
 `to` is a complete rule for an action, not an extra qualifier on a separate
 base rule. An action still has exactly one rule. Its one rule may contain a
@@ -219,6 +245,7 @@ is `never`.
 Given:
 
 ```text
+kora 1
 agent MailAgent
 send_email can to @acme.com, ask to bob@other.com
 ```

@@ -36,11 +36,16 @@ kora init
 Edit it to describe the actions your agent's tools expose:
 
 ```text
+kora 1
 agent Assistant
 read_file can
 write_file ask
 delete_file never
 ```
+
+The `kora 1` line is optional. Without it, rules continue to use the exact
+existing versionless behavior; there is no migration tool. Unknown rule
+versions are rejected.
 
 Check decisions from a terminal:
 
@@ -119,11 +124,14 @@ official MCP filesystem server on first use):
 
 ## Rule syntax
 
-A file starts with one agent name. Action names start with a letter and may
-contain letters, numbers, `_`, `-`, and `.`; this supports common MCP tool
+A file may start with `kora 1`, followed by one agent name, or start directly
+with the agent name for the versionless format. Both currently have identical
+semantics; unknown versions are rejected. Action names start with a letter and
+may contain letters, numbers, `_`, `-`, and `.`; this supports common MCP tool
 names. Anything not listed is `never`.
 
 ```text
+kora 1
 agent Assistant
 read_file can
 send_email ask
